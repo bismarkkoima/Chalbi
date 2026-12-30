@@ -36,6 +36,10 @@ android {
         }
     }
     buildTypes {
+        debug {
+            // Unoptimized terrain code makes a debug build take many times longer to start.
+            externalNativeBuild { cmake { arguments += "-DCMAKE_BUILD_TYPE=RelWithDebInfo" } }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

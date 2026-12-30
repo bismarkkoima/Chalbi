@@ -7,11 +7,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
-/** Needs a device or emulator with Vulkan compute. */
+private const val LIMIT_MS = 400_000L
+
+/** Needs a device or emulator with Vulkan compute. The long limits are for emulators without hardware acceleration. */
 class SmokeTest {
     @get:Rule val rule = createAndroidComposeRule<MainActivity>()
 
-    private fun waitForPicture() = rule.waitUntil(120_000) {
+    private fun waitForPicture() = rule.waitUntil(LIMIT_MS) {
         rule.onAllNodes(hasText("Pass 0", substring = true) or hasText("Getting ready")).fetchSemanticsNodes().isEmpty()
     }
 
@@ -24,7 +26,7 @@ class SmokeTest {
     }
 
     @Test fun switchesLandAndQuality() {
-        rule.waitUntil(60_000) { rule.onAllNodesWithText("Getting ready").fetchSemanticsNodes().isEmpty() }
+        rule.waitUntil(LIMIT_MS) { rule.onAllNodesWithText("Getting ready").fetchSemanticsNodes().isEmpty() }
         rule.onNodeWithText("Draft").performClick()
         rule.onNodeWithText("Land").performClick()
         for (land in listOf("Dunes", "Coast", "Ridges", "Island")) rule.onNodeWithText(land).performClick()
@@ -35,7 +37,7 @@ class SmokeTest {
         waitForPicture()
         val start = System.currentTimeMillis()
         rule.onNodeWithContentDescription("Save picture to gallery").performClick()
-        rule.waitUntil(60_000) { rule.onAllNodesWithText("Picture saved", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(LIMIT_MS) { rule.onAllNodesWithText("Picture saved", substring = true).fetchSemanticsNodes().isNotEmpty() }
         rule.activity.contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Images.Media.SIZE),
             "${MediaStore.Images.Media.DISPLAY_NAME} LIKE 'Chalbi-%' AND ${MediaStore.Images.Media.DATE_ADDED} >= ?", arrayOf("${start / 1000 - 1}"), null).use {
             assertTrue(it != null && it.moveToFirst() && it.getLong(0) > 10_000)
