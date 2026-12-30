@@ -97,7 +97,7 @@ private enum class Drawer(val label: String, val icon: DrawScope.(Color) -> Unit
 
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(8.dp)) {
             Row(Modifier.fillMaxWidth().background(Ink.panel, RoundedCornerShape(14.dp)).padding(4.dp), Arrangement.spacedBy(4.dp)) {
-                for (d in Drawer.entries) Key(d.label, { drawer = if (drawer == d) null else d }, Modifier.weight(1f), on = drawer == d, icon = d.icon)
+                for (d in Drawer.entries) TabKey(d.label, d.icon, drawer == d, { drawer = if (drawer == d) null else d }, Modifier.weight(1f))
             }
             drawer?.let {
                 Spacer(Modifier.height(6.dp))

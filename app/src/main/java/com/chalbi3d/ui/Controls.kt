@@ -58,6 +58,20 @@ suspend fun androidx.compose.ui.input.pointer.PointerInputScope.dragPad(onDrag: 
         } finally { onDrag(false) }
     }
 
+/** A key with its label under the icon, for rows too narrow to hold both side by side. */
+@Composable fun TabKey(text: String, icon: DrawScope.(Color) -> Unit, on: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(10.dp)
+    val ink = if (on) Ink.deep else Ink.text
+    Column(
+        modifier.heightIn(min = 52.dp).clip(shape).then(if (on) Modifier.background(Ink.sun) else Modifier.background(Ink.metal))
+            .border(1.dp, if (on) Ink.sun else Ink.edge, shape).selectable(on, role = Role.Tab, onClick = onClick).padding(vertical = 6.dp),
+        Arrangement.spacedBy(2.dp, Alignment.CenterVertically), Alignment.CenterHorizontally,
+    ) {
+        Canvas(Modifier.size(20.dp)) { icon(this, ink) }
+        Text(text, color = ink, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
 /** A ball whose grid turns with the drag, so the hand can feel which way the camera goes. */
 @Composable fun OrbitBall(onDrag: (Boolean) -> Unit, onMove: (Float, Float) -> Unit, modifier: Modifier = Modifier) {
     var yaw by remember { mutableFloatStateOf(0.4f) }
