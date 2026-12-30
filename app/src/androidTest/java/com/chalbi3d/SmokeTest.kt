@@ -1,0 +1,59 @@
+package com.chalbi3d
+
+import android.provider.MediaStore
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+/** Needs a device or emulator with Vulkan compute. */
+class SmokeTest {
+    @get:Rule val rule = createAndroidComposeRule<MainActivity>()
+
+    private fun waitForPicture() = rule.waitUntil(120_000) {
+        rule.onAllNodes(hasText("Pass 0", substring = true) or hasText("Getting ready")).fetchSemanticsNodes().isEmpty()
+    }
+
+    @Test fun launchesAndRenders() = waitForPicture()
+
+    @Test fun orbitThenRefines() {
+        waitForPicture()
+        rule.onNodeWithContentDescription("Orbit the camera").performTouchInput { swipeRight() }
+        waitForPicture()
+    }
+
+    @Test fun switchesLandAndQuality() {
+        rule.waitUntil(60_000) { rule.onAllNodesWithText("Getting ready").fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithText("Draft").performClick()
+        rule.onNodeWithText("Land").performClick()
+        for (land in listOf("Dunes", "Coast", "Ridges", "Island")) rule.onNodeWithText(land).performClick()
+        waitForPicture()
+    }
+
+    @Test fun exportsToGallery() {
+        waitForPicture()
+        val start = System.currentTimeMillis()
+        rule.onNodeWithContentDescription("Save picture to gallery").performClick()
+        rule.waitUntil(60_000) { rule.onAllNodesWithText("Picture saved", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        rule.activity.contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Images.Media.SIZE),
+            "${MediaStore.Images.Media.DISPLAY_NAME} LIKE 'Chalbi-%' AND ${MediaStore.Images.Media.DATE_ADDED} >= ?", arrayOf("${start / 1000 - 1}"), null).use {
+            assertTrue(it != null && it.moveToFirst() && it.getLong(0) > 10_000)
+        }
+    }
+
+    /** Repeated background trips recreate the surface; native memory must not climb with them. */
+    @Test fun survivesBackgroundingWithoutLeaking() {
+        waitForPicture()
+        fun cycle(n: Int) = repeat(n) {
+            rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        }
+        cycle(3)
+        val before = android.os.Debug.getNativeHeapAllocatedSize()
+        cycle(10)
+        waitForPicture()
+        val growth = android.os.Debug.getNativeHeapAllocatedSize() - before
+        assertTrue("native heap grew by $growth bytes", growth < 12_000_000)
+    }
+}

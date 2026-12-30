@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// tileOffset counts display pixels here; imageWidth/Height is the working area, which
+// is smaller than the display while the camera is being dragged.
+vec3 fetch(ivec2 p) {
+    vec3 c = imageLoad(accumImage, clamp(p, ivec2(0), ivec2(pc.imageWidth, pc.imageHeight) - 1)).rgb;
+    return any(isnan(c)) || any(isinf(c)) ? vec3(0.0) : clamp(c, 0.0, 1000.0);
+}
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) + ivec2(pc.tileOffsetX, pc.tileOffsetY);
+    ivec2 size = imageSize(displayImage);
+    if (any(greaterThanEqual(px, size))) return;
+    vec3 c;
+    if (size == ivec2(pc.imageWidth, pc.imageHeight)) c = fetch(px);
+    else {
+        vec2 q = (vec2(px) + 0.5) * vec2(pc.imageWidth, pc.imageHeight) / vec2(size) - 0.5;
+        ivec2 i = ivec2(floor(q)); vec2 f = fract(q);
+        c = mix(mix(fetch(i), fetch(i + ivec2(1,0)), f.x), mix(fetch(i + ivec2(0,1)), fetch(i + ivec2(1,1)), f.x), f.y);
+    }
+    c *= cam.sunDir.w;
+    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0); // ACES fit
+    c = mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+    imageStore(displayImage, px, vec4(c, 1.0));
+}

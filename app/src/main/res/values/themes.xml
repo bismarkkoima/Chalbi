@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.Chalbi" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#131415</item>
+    </style>
+</resources>

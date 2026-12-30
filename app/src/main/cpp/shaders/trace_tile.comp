@@ -1,0 +1,298 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+const int MAT_DIFFUSE = 0, MAT_CHROME = 1, MAT_GLASS = 2, MAT_ROCK = 3, MAT_TERRAIN = 4, MAT_WATER = 5, MAT_SALT = 6;
+
+struct Hit { float t; vec3 n; int mat; vec3 color; float rough; };
+
+// ---- Sky: Rayleigh/Mie-inspired, shared by primary, bounce and fog rays ----
+vec3 skyBase(vec3 d) {
+    vec3 sun = cam.sunDir.xyz;
+    float mu = dot(d, sun), up = max(d.y, 0.0);
+    float day = smoothstep(-0.12, 0.35, sun.y);
+    float airmass = 1.0 / (up + 0.12);
+    // Blue scatters first: long paths and low suns run warm.
+    vec3 beta = vec3(0.058, 0.135, 0.331);
+    vec3 sunPath = exp(-beta * 1.1 / (max(sun.y, 0.0) + 0.12));
+    vec3 inscatter = 1.0 - exp(-beta * airmass * 0.9);
+    float rayleigh = 0.75 * (1.0 + mu * mu);
+    vec3 c = inscatter * rayleigh * mix(sunPath, vec3(1.0), 0.45) * (0.08 + 1.15 * day);
+    float g = 0.76;
+    float mie = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5);
+    c += sunPath * mie * 0.035 * (1.0 + 8.0 * cam.lowerLeft.w) * (0.25 + day) * exp(-up * 2.5);
+    return c;
+}
+vec3 sky(vec3 d, bool withSun) {
+    vec3 c = skyBase(d);
+    float cover = cam.horizontal.w;
+    float cloud = 0.0;
+    if (cover > 0.0 && d.y > 0.015) {
+        vec2 q = d.xz / (d.y + 0.08);
+        float n = fbm(vec3(q * 0.9, 3.0), 5) + 0.28 * (fbm(vec3(q * 3.1, 9.0), 3) - 0.44);
+        cloud = smoothstep(0.62 - 0.38 * cover, 0.86 - 0.28 * cover, n) * smoothstep(0.015, 0.16, d.y);
+        float lit = 0.6 + 0.4 * smoothstep(0.0, 1.0, 1.0 - n);
+        float rim = pow(max(dot(d, cam.sunDir.xyz), 0.0), 8.0);
+        vec3 cc = cam.sunColor.rgb * (0.30 * lit + 0.14 * rim) + skyBase(vec3(0.0, 1.0, 0.0)) * 0.55;
+        c = mix(c, cc, cloud * 0.9);
+    }
+    if (withSun) {
+        float disc = smoothstep(0.99985, 0.99995, dot(d, cam.sunDir.xyz));
+        c += cam.sunColor.rgb * 18.0 * disc * (1.0 - cloud);
+    }
+    return c;
+}
+
+// ---- Terrain ----
+float terrainY(vec2 xz) {
+    float h = textureLod(heightMap, xz / (2.0 * TERRAIN_HALF) + 0.5, 0.0).r;
+    return (h - SEA_LEVEL) * cam.origin.w;
+}
+float traceTerrain(vec3 ro, vec3 rd, float tMax) {
+    float amp = cam.origin.w, t0, t1;
+    vec3 lo = vec3(-TERRAIN_HALF, -SEA_LEVEL * amp - 0.01, -TERRAIN_HALF);
+    vec3 hi = vec3(TERRAIN_HALF, (1.0 - SEA_LEVEL) * amp + 0.01, TERRAIN_HALF);
+    if (!rayBox(ro, rd, lo, hi, t0, t1)) return INF;
+    t1 = min(t1, tMax);
+    float t = t0, prev = t0;
+    for (int i = 0; i < 220 && t < t1; i++) {
+        vec3 p = ro + rd * t;
+        float dh = p.y - terrainY(p.xz);
+        if (dh < 0.0) {
+            // Entering through the side skirt counts as a hit at the wall.
+            if (i == 0) return t;
+            float a = prev, b = t;
+            for (int k = 0; k < 7; k++) {
+                float m = 0.5 * (a + b);
+                vec3 q = ro + rd * m;
+                if (q.y < terrainY(q.xz)) b = m; else a = m;
+            }
+            return a;
+        }
+        prev = t;
+        t += max(dh * 0.42, 0.006 + 0.0012 * t);
+    }
+    return INF;
+}
+vec3 terrainNormal(vec2 p, float t) {
+    float e = max(0.026, 0.0015 * t);
+    float dx = terrainY(p + vec2(e, 0)) - terrainY(p - vec2(e, 0));
+    float dz = terrainY(p + vec2(0, e)) - terrainY(p - vec2(0, e));
+    return normalize(vec3(-dx, 2.0 * e, -dz));
+}
+
+// ---- Constructive solids: a union starts a group, later subtract/intersect ops shape that group ----
+uint groupMask;
+float solids(vec3 p, out int id) {
+    int n = int(cam.sunColor.w), curId = -1;
+    float best = INF, cur = INF;
+    id = -1;
+    bool active_ = false;
+    for (int i = 0; i < n; i++) {
+        int op = prims[i].boolOp;
+        if (op == 0) {
+            if (cur < best) { best = cur; id = curId; }
+            cur = INF; curId = i;
+            active_ = (groupMask & (1u << uint(i))) != 0u;
+            if (active_) cur = primitiveDistance(prims[i], p);
+        } else if (active_) {
+            float d = primitiveDistance(prims[i], p);
+            cur = max(cur, op == 1 ? -d : d);
+        }
+    }
+    if (cur < best) { best = cur; id = curId; }
+    return best;
+}
+float traceSolids(vec3 ro, vec3 rd, float tMax, out int id) {
+    int n = int(cam.sunColor.w);
+    float t = INF, tEnd = 0.0;
+    groupMask = 0u; id = -1;
+    for (int i = 0; i < n; i++) {
+        if (prims[i].boolOp != 0) continue;
+        float a, b;
+        if (raySphere(ro, rd, prims[i].positionRadius.xyz, prims[i].positionRadius.w * 1.42, a, b)) {
+            groupMask |= 1u << uint(i);
+            t = min(t, a); tEnd = max(tEnd, b);
+        }
+    }
+    if (groupMask == 0u) return INF;
+    tEnd = min(tEnd, tMax);
+    float side = solids(ro, id) < 0.0 ? -1.0 : 1.0; // inside glass we march to the exit
+    for (int i = 0; i < 110 && t < tEnd; i++) {
+        float d = side * solids(ro + rd * t, id);
+        if (d < 0.0004 * (1.0 + t)) return id >= 0 ? t : INF;
+        t += d;
+    }
+    return INF;
+}
+vec3 solidNormal(vec3 p) {
+    const vec2 k = vec2(1.0, -1.0);
+    const float e = 0.0012;
+    int id;
+    return normalize(k.xyy * solids(p + k.xyy * e, id) + k.yyx * solids(p + k.yyx * e, id) +
+                     k.yxy * solids(p + k.yxy * e, id) + k.xxx * solids(p + k.xxx * e, id));
+}
+
+// ---- Procedural surfaces ----
+vec3 strata(vec3 p) {
+    float w = fbm(p * 1.3, 3);
+    float band = fbm(vec3(0.0, p.y * 7.0 + w * 2.2, 4.0), 4);
+    vec3 c = mix(vec3(0.20, 0.155, 0.13), vec3(0.47, 0.35, 0.26), smoothstep(0.25, 0.65, band));
+    return mix(c, vec3(0.30, 0.29, 0.29), 0.45 * smoothstep(0.4, 0.65, fbm(p * 4.0 + 7.0, 3)));
+}
+vec3 terrainColor(vec3 p, vec3 n) {
+    float wob = fbm(p * 2.4, 4) - 0.45;
+    float alt = p.y / max(cam.origin.w, 0.01) + wob * 0.12;
+    float flatness = n.y + wob * 0.22;
+    vec3 c = strata(p);
+    if (cam.vertical.w < 0.0) { // dry land: wind-rippled sand between bare rock
+        float ripple = 0.93 + 0.07 * sin((p.x * 1.0 + p.z * 0.4 + wob * 0.6) * 60.0) * exp(-length(p - cam.origin.xyz) * 0.12);
+        vec3 sand = mix(vec3(0.55, 0.36, 0.20), vec3(0.64, 0.47, 0.29), wob + 0.45) * ripple;
+        return mix(c, sand, smoothstep(0.42, 0.62, flatness));
+    }
+    vec3 scrub = mix(vec3(0.085, 0.12, 0.04), vec3(0.20, 0.20, 0.085), fbm(p * 6.0 + 3.0, 3));
+    c = mix(c, scrub, smoothstep(0.70, 0.84, flatness) * (1.0 - smoothstep(0.30, 0.45, alt)));
+    c = mix(c, vec3(0.62, 0.52, 0.37), (1.0 - smoothstep(0.025, 0.06, alt)) * smoothstep(0.62, 0.8, flatness));
+    return mix(c, vec3(0.80, 0.83, 0.87), smoothstep(0.50, 0.58, alt) * smoothstep(0.60, 0.76, flatness));
+}
+vec3 waterNormal(vec2 p, float t) {
+    float ph = cam.vertical.w, s = 0.10 / (1.0 + 0.16 * t), e = 0.02;
+    vec3 q = vec3(p * 3.2, ph);
+    float h = fbm(q, 3), hx = fbm(q + vec3(e, 0, 0), 3), hz = fbm(q + vec3(0, e, 0), 3);
+    return normalize(vec3(-(hx - h) / e * s, 1.0, -(hz - h) / e * s));
+}
+
+bool closest(vec3 ro, vec3 rd, out Hit h) {
+    h.t = INF; h.mat = -1; h.rough = 1.0; h.color = vec3(0.0); h.n = vec3(0, 1, 0);
+    if (cam.vertical.w >= 0.0) {
+        float tw = rayPlaneY(ro, rd, 0.0);
+        if (tw < 400.0) { h.t = tw; h.mat = MAT_WATER; }
+    } else { // drained: a salt flat runs to the horizon where the sea floor was
+        float ts = rayPlaneY(ro, rd, -SEA_LEVEL * cam.origin.w + 0.004);
+        if (ts < 400.0) { h.t = ts; h.mat = MAT_SALT; }
+    }
+    float tt = traceTerrain(ro, rd, h.t);
+    if (tt < h.t) { h.t = tt; h.mat = MAT_TERRAIN; }
+    int id;
+    float ts = traceSolids(ro, rd, h.t, id);
+    if (ts < h.t) {
+        h.t = ts;
+        h.mat = prims[id].materialId;
+        vec3 p = ro + rd * ts;
+        h.n = solidNormal(p);
+        h.color = h.mat == MAT_ROCK ? strata(p) : prims[id].colorRough.rgb;
+        h.rough = prims[id].colorRough.a;
+        return true;
+    }
+    if (h.mat < 0) return false;
+    vec3 p = ro + rd * h.t;
+    if (h.mat == MAT_WATER) { h.n = waterNormal(p.xz, h.t); return true; }
+    if (h.mat == MAT_SALT) {
+        // Cracked polygons: distance to the border between jittered cells.
+        vec2 g = p.xz * 1.6, c0 = floor(g); float d1 = 9.0, d2 = 9.0;
+        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+            ivec3 k = ivec3(ivec2(c0) + ivec2(i, j), 5);
+            float d = length(vec2(k.xy) + vec2(hash3(k), hash3(k + ivec3(0, 0, 9))) - g);
+            if (d < d1) { d2 = d1; d1 = d; } else d2 = min(d2, d);
+        }
+        float crack = (1.0 - smoothstep(0.0, 0.09, d2 - d1)) * exp(-h.t * 0.06);
+        h.color = mix(vec3(0.60, 0.55, 0.47), vec3(0.40, 0.32, 0.24), fbm(p * 0.35, 3)) * (1.0 - 0.35 * crack);
+        return true;
+    }
+    h.n = terrainNormal(p.xz, h.t);
+    h.color = terrainColor(p, h.n);
+    float bump = 0.35 / (1.0 + 0.25 * h.t);
+    vec3 bq = p * 9.0;
+    h.n = normalize(h.n + bump * (vec3(noise3(bq), noise3(bq + 31.0), noise3(bq + 57.0)) - 0.5));
+    return true;
+}
+bool occluded(vec3 ro, vec3 rd) {
+    int id;
+    if (traceSolids(ro, rd, INF, id) < INF) return true;
+    return traceTerrain(ro, rd, INF) < INF;
+}
+
+vec3 cosineDir(vec3 n) {
+    float z = rand01() * 2.0 - 1.0, a = 2.0 * PI * rand01(), r = sqrt(max(0.0, 1.0 - z * z));
+    return normalize(n + 0.999 * vec3(r * cos(a), r * sin(a), z));
+}
+float schlick(float c, float f0) { return f0 + (1.0 - f0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0); }
+
+vec3 directSun(vec3 p, vec3 n) {
+    vec3 l = normalize(cam.sunDir.xyz + 0.012 * (vec3(rand01(), rand01(), rand01()) - 0.5));
+    float nl = dot(n, l);
+    if (nl <= 0.0 || l.y <= 0.0 || occluded(p, l)) return vec3(0.0);
+    return cam.sunColor.rgb * nl;
+}
+
+vec3 radiance(vec3 ro, vec3 rd) {
+    vec3 sum = vec3(0.0), thr = vec3(1.0);
+    vec3 ambient = skyBase(vec3(0.0, 1.0, 0.0)) * 0.9;
+    bool specular = true;
+    for (uint b = 0u; b < pc.maxBounces; b++) {
+        Hit h;
+        if (!closest(ro, rd, h)) return sum + thr * sky(rd, specular);
+        float fog = 1.0 - exp(-h.t * cam.lowerLeft.w * 0.12);
+        // Distant sea melts into the horizon even in clear air.
+        if (h.mat == MAT_WATER) fog = max(fog, smoothstep(60.0, 380.0, h.t));
+        sum += thr * fog * skyBase(normalize(vec3(rd.x, max(rd.y, 0.02), rd.z)));
+        thr *= 1.0 - fog;
+        vec3 p = ro + rd * h.t;
+        bool last = b + 1u >= pc.maxBounces;
+        float lift = 0.002 * (1.0 + 0.3 * h.t);
+
+        if (h.mat == MAT_WATER) {
+            float f = schlick(max(dot(-rd, h.n), 0.0), 0.02);
+            vec3 r = reflect(rd, h.n); r.y = abs(r.y) + 1e-3; r = normalize(r);
+            float depth = max(-terrainY(clamp(p.xz, -TERRAIN_HALF, TERRAIN_HALF)), 0.0);
+            vec3 body = mix(vec3(0.17, 0.33, 0.28), vec3(0.008, 0.05, 0.085), 1.0 - exp(-depth * 5.0));
+            if (last) return sum + thr * mix(body * (ambient + 0.25 * cam.sunColor.rgb * cam.sunDir.y), sky(r, false), f);
+            ro = p + vec3(0, lift, 0); rd = r; specular = false;
+            // Body and reflection are both followed, which is far quieter than picking one at random.
+            vec3 sun = directSun(ro, vec3(0, 1, 0));
+            sum += thr * (1.0 - f) * body * (sun * 0.6 + ambient);
+            thr *= f;
+            // The sun's glint is added directly: chasing its tiny disc would leave speckles.
+            sum += thr * sun * 4.0 * pow(max(dot(r, cam.sunDir.xyz), 0.0), 260.0);
+            continue;
+        }
+        if (h.mat == MAT_CHROME) {
+            thr *= mix(vec3(0.92), h.color, 0.6);
+            rd = normalize(reflect(rd, h.n) + h.rough * 0.5 * (cosineDir(h.n) - h.n * 0.5));
+            ro = p + h.n * lift; specular = true;
+            if (last) return sum + thr * sky(rd, false);
+            continue;
+        }
+        if (h.mat == MAT_GLASS) {
+            bool entering = dot(rd, h.n) < 0.0;
+            vec3 n = entering ? h.n : -h.n;
+            float c = -dot(rd, n);
+            vec3 r = refract(rd, n, entering ? 1.0 / 1.5 : 1.5);
+            bool bounceOff = dot(r, r) < 0.01 || rand01() < schlick(c, 0.04);
+            if (!bounceOff && entering) thr *= mix(vec3(1.0), h.color, 0.5);
+            rd = bounceOff ? reflect(rd, n) : r;
+            ro = p + n * (bounceOff ? lift : -2.0 * lift); specular = true;
+            if (last) return sum + thr * sky(rd, false);
+            continue;
+        }
+        vec3 q = p + h.n * lift + vec3(0, lift, 0);
+        sum += thr * h.color * directSun(q, h.n);
+        thr *= h.color;
+        if (last) return sum + thr * ambient * (0.5 + 0.5 * h.n.y);
+        ro = q; rd = cosineDir(h.n); specular = false;
+    }
+    return sum;
+}
+
+void main() {
+    uvec2 px = gl_GlobalInvocationID.xy + uvec2(pc.tileOffsetX, pc.tileOffsetY);
+    if (px.x >= pc.imageWidth || px.y >= pc.imageHeight) return;
+    rngState = pcg(px.x + pcg(px.y + pcg(pc.sampleIndex + pcg(pc.rngSeed))));
+    vec2 uv = (vec2(px) + vec2(rand01(), rand01())) / vec2(pc.imageWidth, pc.imageHeight);
+    vec3 rd = normalize(cam.lowerLeft.xyz + uv.x * cam.horizontal.xyz + (1.0 - uv.y) * cam.vertical.xyz);
+    vec3 c = radiance(cam.origin.xyz, rd);
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+    c = min(c, vec3(24.0)); // keeps rare bright paths from leaving permanent specks
+    if (pc.resetAccum == 0u) c = mix(imageLoad(accumImage, ivec2(px)).rgb, c, 1.0 / float(pc.sampleIndex + 1u));
+    imageStore(accumImage, ivec2(px), vec4(c, 1.0));
+}

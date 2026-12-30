@@ -1,0 +1,203 @@
+package com.chalbi3d.ui
+
+import android.app.Application
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.os.Environment
+import android.os.PowerManager
+import android.provider.MediaStore
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.chalbi3d.BuildConfig
+import com.chalbi3d.engine.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.Executors
+import kotlin.random.Random
+
+const val WIRE_GRID = 49
+
+enum class ViewMode(val label: String) { Picture("Picture"), Both("Picture + lines"), Lines("Lines") }
+
+class StudioModel(app: Application) : AndroidViewModel(app) {
+    var scene by mutableStateOf(SceneState()); private set
+    var selected by mutableIntStateOf(-1); private set
+    var quality by mutableStateOf(Quality.Balanced); private set
+    var paused by mutableStateOf(false); private set
+    var viewMode by mutableStateOf(ViewMode.Picture)
+    var crop by mutableStateOf<Rect?>(null); private set
+    var heights by mutableStateOf<FloatArray?>(null); private set
+    /** Goes up whenever the camera moves, so the line overlay redraws. */
+    var cameraTick by mutableIntStateOf(0); private set
+    var message by mutableStateOf<String?>(null)
+    var saved by mutableStateOf<List<String>>(emptyList()); private set
+    var busy by mutableStateOf(false); private set
+    var ready by mutableStateOf(false); private set
+    var problem by mutableStateOf<String?>(null); private set
+
+    private var foreground = false
+    private var tooHot = false
+    private val dir = File(app.filesDir, "scenes").apply { mkdirs() }
+    private val autosave = File(app.filesDir, "autosave.json")
+    // One thread keeps engine commands in the order the user made them.
+    private val commands = Executors.newSingleThreadExecutor()
+    private val edits = Channel<SceneState>(Channel.CONFLATED)
+
+    /** Null until the GPU is set up, which can take a few seconds on a first run. */
+    var engine by mutableStateOf<ChalbiNativeBridge?>(null); private set
+
+    init {
+        viewModelScope.launch {
+            // Not cancellable, so closing the app mid-setup can't leak the engine.
+            val engine = withContext(NonCancellable + Dispatchers.Default) {
+                try {
+                    ChalbiNativeBridge.create(BuildConfig.DEBUG).also { if (autosave.exists()) runCatching { it.load(autosave.path) } }
+                } catch (e: IllegalStateException) { problem = e.message; null }
+            } ?: return@launch
+            if (!isActive) { engine.close(); return@launch }
+            this@StudioModel.engine = engine
+            applyPause()
+            adopt()
+            ready = true
+            for (s in edits) withContext(Dispatchers.Default) {
+                val reshaped = !sameLand(s, engine.scene())
+                engine.setScene(s)
+                if (reshaped) heights = engine.heights(WIRE_GRID)
+            }
+        }
+        refreshSaved()
+    }
+
+    private fun sameLand(a: SceneState, b: SceneState) =
+        a.land == b.land && a.seed == b.seed && a.height == b.height && a.roughness == b.roughness && a.erosion == b.erosion
+
+    private suspend fun adopt() {
+        val e = engine ?: return
+        scene = e.scene(); selected = -1
+        heights = withContext(Dispatchers.Default) { e.heights(WIRE_GRID) }
+        cameraTick++
+    }
+
+    private fun command(block: ChalbiNativeBridge.() -> Unit) {
+        val e = engine ?: return
+        commands.execute { runCatching { e.block() } }
+    }
+
+    // ---- Scene ----
+    fun edit(change: (SceneState) -> SceneState) {
+        if (!ready) return
+        scene = change(scene)
+        edits.trySend(scene)
+    }
+    fun pickLand(land: Land) = edit { it.copy(land = land, water = land != Land.Dunes) }
+    fun newSeed() = edit { it.copy(seed = Random.nextInt(1, SceneState.MAX_SEED)) }
+
+    fun add(shape: Shape) {
+        if (scene.objects.size >= SceneState.MAX_OBJECTS) { message = "A scene can hold ${SceneState.MAX_OBJECTS} objects."; return }
+        // New shapes land on the selected one, ready to be combined with it.
+        val base = scene.objects.getOrNull(selected)
+        edit { it.copy(objects = it.objects + SolidObject(shape, x = base?.x ?: 0f, y = base?.y ?: 3.5f, z = base?.z ?: 0f, size = base?.size ?: 1f)) }
+        selected = scene.objects.lastIndex
+    }
+    fun select(i: Int) { selected = if (selected == i) -1 else i }
+    fun editSelected(change: (SolidObject) -> SolidObject) {
+        val i = selected
+        if (i in scene.objects.indices) edit { s -> s.copy(objects = s.objects.mapIndexed { k, o -> if (k == i) change(o) else o }) }
+    }
+    fun deleteSelected() {
+        val i = selected
+        if (i in scene.objects.indices) edit { s -> s.copy(objects = s.objects.filterIndexed { k, _ -> k != i }) }
+        selected = -1
+    }
+
+    // ---- Camera and renderer ----
+    fun move(kind: CameraMove, dx: Float = 0f, dy: Float = 0f) { engine?.move(kind, dx, dy); cameraTick++ }
+    private var dragging = false
+    fun drag(on: Boolean) { if (dragging != on) { dragging = on; command { setInteractive(on) } } }
+    fun chooseQuality(q: Quality) { quality = q; command { setQuality(q) } }
+    fun togglePause() { paused = !paused; applyPause() }
+    private fun applyPause() { val stop = paused || !foreground || tooHot; command { setPaused(stop) } }
+    fun chooseCrop(r: Rect?) { crop = r; command { if (r == null) setCrop(0f, 0f, 1f, 1f) else setCrop(r.left, r.top, r.right, r.bottom) } }
+
+    fun onForeground(on: Boolean) {
+        foreground = on
+        applyPause()
+        if (!on && ready) command { save(autosave.path) }
+    }
+    fun onHeat(status: Int) {
+        val hot = status >= PowerManager.THERMAL_STATUS_CRITICAL
+        if (status == PowerManager.THERMAL_STATUS_SEVERE && quality != Quality.Draft) {
+            chooseQuality(Quality.Draft)
+            message = "Your phone is hot, so rendering switched to Draft."
+        }
+        if (hot && !tooHot) message = "Rendering paused to let your phone cool down."
+        tooHot = hot
+        applyPause()
+    }
+
+    // ---- Files ----
+    private fun refreshSaved() {
+        saved = dir.listFiles { f -> f.extension == "json" }.orEmpty().sortedByDescending { it.lastModified() }.map { it.nameWithoutExtension }
+    }
+    private fun work(block: suspend (ChalbiNativeBridge) -> String?) {
+        val e = engine ?: return
+        if (busy) return
+        busy = true
+        viewModelScope.launch {
+            message = try { block(e) } catch (x: Exception) { x.message ?: "Something went wrong." }
+            busy = false
+        }
+    }
+    fun saveScene() = work { e ->
+        val name = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss"))
+        // The newest edit may still be on its way to the engine.
+        withContext(Dispatchers.IO) { e.setScene(scene); e.save(File(dir, "$name.json").path) }
+        refreshSaved()
+        "Scene saved"
+    }
+    fun openScene(name: String) = work { e ->
+        withContext(Dispatchers.IO) { e.load(File(dir, "$name.json").path) }
+        adopt()
+        null
+    }
+    fun deleteScene(name: String) {
+        File(dir, "$name.json").delete(); File(dir, "$name.json.height").delete()
+        refreshSaved()
+    }
+
+    fun exportPicture() = work { e ->
+        withContext(Dispatchers.IO) {
+            val picture = checkNotNull(e.capture()) { "There's no picture to save yet." }
+            val resolver = getApplication<Application>().contentResolver
+            val entry = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "Chalbi-${System.currentTimeMillis()}.png")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Chalbi 3D")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = checkNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, entry)) { "The gallery refused the picture." }
+            try {
+                resolver.openOutputStream(uri).use { out -> check(out != null && picture.compress(Bitmap.CompressFormat.PNG, 100, out)) { "Couldn't write the picture." } }
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            } catch (x: Exception) { resolver.delete(uri, null, null); throw x }
+        }
+        "Picture saved to your gallery, in Pictures/Chalbi 3D"
+    }
+
+    override fun onCleared() {
+        commands.shutdown()
+        engine?.close()
+    }
+}
