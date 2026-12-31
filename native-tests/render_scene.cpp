@@ -1,8 +1,10 @@
 // Renders a demo scene to a PPM file on any desktop Vulkan driver:
+//   render_scene out.ppm scene.json [samples] [width] [height]
 //   render_scene out.ppm [preset 0-3] [samples] [objects 0-2, 2 = worm and walkers] [sun elevation] [width] [height] [dust]
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <thread>
 
 #include "Engine.hpp"
@@ -27,9 +29,11 @@ int main(int argc, char** argv) {
         p.push_back({{4.7f, 2.2f, 3.0f, 0.7f}, {0.5f, 0.5f, 0.5f, 1}, 3, 0, 3, 0});
         p.push_back({{-3.9f, 2.4f, 4.4f, 0.8f}, {0.1f, 0.45f, 0.42f, 1}, 2, 0, 0, 0});
     }
-    engine.scene().setScene(t, e, p);
+    const std::string file = argc > 2 ? argv[2] : "";
+    const bool json = file.ends_with(".json");
+    if (json) engine.scene().load(file); else engine.scene().setScene(t, e, p);
     engine.setQuality(Quality::Ultra);
-    engine.setOutputSize(static_cast<uint32_t>(arg(6, 480)), static_cast<uint32_t>(arg(7, 480)));
+    engine.setOutputSize(static_cast<uint32_t>(arg(json ? 4 : 6, 480)), static_cast<uint32_t>(arg(json ? 5 : 7, 480)));
     const uint32_t want = static_cast<uint32_t>(arg(3, 24));
     while (engine.status().sample < want && !engine.status().failed) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     auto pic = engine.capture();

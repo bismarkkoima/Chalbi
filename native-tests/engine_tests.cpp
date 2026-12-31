@@ -195,6 +195,47 @@ static void desertShapesAndDustAppear(Engine& e) {
     env.dust = 1;
     EXPECT(difference(empty, shot({}), everywhere) > 5);
 }
+static void buildingShapesAppear(Engine& e) {
+    e.scene().resetCamera();
+    TerrainParams t; t.height = 0.4f;
+    Environment env;
+    auto shot = [&](std::vector<Primitive> p) {
+        const auto s = e.status().sweeps;
+        e.scene().setScene(t, env, std::move(p)); e.sceneChanged();
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        EXPECT(waitFor(e, [&](auto st) { return st.sweeps > s && st.sample >= 4; }));
+        return e.capture();
+    };
+    auto shape = [](int type, float turn, int material = 0) { return Primitive{{0, 0, 0, 2}, {0.9f, 0.1f, 0.05f, 1}, type, 0, material, 0, {0.8f, 0.9f, 0.2f, turn}}; };
+    const auto empty = shot({});
+    std::vector<Engine::Picture> seen;
+    for (int type = 7; type <= 13; type++) {
+        const auto p = shot({shape(type, 0.5f)});
+        EXPECT(difference(empty, p, everywhere) > 1.5);
+        for (const auto& other : seen) EXPECT(difference(other, p, everywhere) > 0.7); // each shape is its own
+        if (type != 9) EXPECT(difference(p, shot({shape(type, 1.9f)}), everywhere) > 0.7); // turning shows
+        seen.push_back(p);
+    }
+    // After sunset a glowing shape shines and a matte one doesn't.
+    env.sunElevation = -0.05f;
+    auto bright = [](const Engine::Picture& p) { int n = 0; for (size_t i = 0; i < p.rgba.size(); i += 4) n += p.rgba[i] > 180; return n; };
+    const int matte = bright(shot({shape(7, 0.5f)})), glow = bright(shot({shape(7, 0.5f, 4)}));
+    EXPECT(glow > matte + 500);
+}
+static void templatesLoad() {
+    int found = 0;
+    for (const auto& f : std::filesystem::directory_iterator(TEMPLATES)) {
+        if (f.path().extension() != ".json") continue;
+        SceneManager m;
+        m.load(f.path().string());
+        const auto s = m.snapshot().scene;
+        EXPECT(s.primitives.size() >= 4 && s.primitives.size() <= kMaxPrimitives);
+        for (const auto& p : s.primitives) // inside what the app's sliders can reach
+            EXPECT(std::fabs(p.positionRadius[0]) <= 10 && std::fabs(p.positionRadius[2]) <= 10 && p.positionRadius[1] >= -5 && p.positionRadius[1] <= 12 && p.positionRadius[3] <= 8);
+        found++;
+    }
+    EXPECT(found == 20);
+}
 static void survivesResizesAndResets(Engine& e) {
     for (int i = 0; i < 20; i++) {
         e.setQuality(static_cast<Quality>(i % 3));
@@ -228,6 +269,8 @@ int main(int argc, char** argv) {
         terrainRepeatsAndSinksAtEdges();
         sceneFilesRoundTrip();
     }
+    if (on("templates")) templatesLoad();
+    if (on("buildings")) withEngine({buildingShapesAppear});
     if (on("picture")) withEngine({rendersAndConverges});
     if (on("editing")) withEngine({dragPreviewsThenRefines, cropKeepsOutsidePixels});
     if (on("solids")) withEngine({booleanCutsAHole});

@@ -1,17 +1,25 @@
 package com.chalbi3d.engine
 
-enum class Shape { Sphere, Box, Cone, Ring, Worm, Walker, Rock }
+enum class Shape {
+    Sphere, Box, Cone, Ring, Worm, Walker, Rock, Block, Brick, Column, Arch, Tower, Hero, Florida;
+
+    /** Whether half width, height and depth are set one by one, as shares of the size. */
+    val sized get() = this == Block || this == Brick || this == Arch || this == Tower
+}
 enum class Op(val label: String) { Add("Add"), Cut("Cut away"), Keep("Keep overlap") }
-enum class Finish { Matte, Chrome, Glass, Rock }
+enum class Finish { Matte, Chrome, Glass, Rock, Glow }
 enum class Land { Island, Coast, Ridges, Dunes }
 
 data class SolidObject(
     val shape: Shape = Shape.Sphere, val op: Op = Op.Add, val finish: Finish = Finish.Matte,
     val x: Float = 0f, val y: Float = 2f, val z: Float = 0f, val size: Float = 1f,
     val color: List<Float> = listOf(0.75f, 0.30f, 0.12f), val roughness: Float = 0.02f,
-    /** Worm only, 0 to 1. */
-    val mouth: Float = 0f, val teeth: Float = 0f, val skin: Float = 0f,
-    /** Worm, walker and rock, in radians. */
+    /**
+     * 0 to 1, with a meaning for each shape. Worm: mouth, teeth, rough skin. Block, brick, arch and tower: width, height, depth.
+     * Column: top, height, bottom. Hero: raised arm, then unused.
+     */
+    val a: Float = 0f, val b: Float = 0f, val c: Float = 0f,
+    /** Worm and every later shape, in radians. */
     val turn: Float = 0f,
 )
 
@@ -26,7 +34,7 @@ data class SceneState(
         addAll(listOf(land.ordinal.toFloat(), seed.toFloat(), height, roughness, erosion, sunAzimuth, sunElevation, haze, clouds, exposure, if (water) 1f else 0f, dust))
         for (o in objects) {
             addAll(listOf(o.shape.ordinal.toFloat(), o.op.ordinal.toFloat(), o.finish.ordinal.toFloat(), o.x, o.y, o.z, o.size))
-            addAll(o.color); addAll(listOf(o.roughness, o.mouth, o.teeth, o.skin, o.turn))
+            addAll(o.color); addAll(listOf(o.roughness, o.a, o.b, o.c, o.turn))
         }
     }.toFloatArray()
 

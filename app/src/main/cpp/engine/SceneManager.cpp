@@ -178,7 +178,7 @@ static void sanitize(Scene& s) {
         for (int i = 0; i < 3; i++) p.positionRadius[i] = finite(p.positionRadius[i], -50, 50, 0);
         p.positionRadius[3] = finite(p.positionRadius[3], 0.05f, 10, 1);
         for (float& v : p.colorRough) v = finite(v, 0, 1, 0.5f);
-        p.type = std::clamp(p.type, 0, 6); p.boolOp = std::clamp(p.boolOp, 0, 2); p.materialId = std::clamp(p.materialId, 0, 3);
+        p.type = std::clamp(p.type, 0, 13); p.boolOp = std::clamp(p.boolOp, 0, 2); p.materialId = std::clamp(p.materialId, 0, 4);
         p.pad = 0;
         for (int i = 0; i < 3; i++) p.detail[i] = finite(p.detail[i], 0, 1, 1);
         p.detail[3] = finite(p.detail[3], -7, 7, 0);
@@ -358,7 +358,12 @@ void SceneManager::load(const std::string& path) {
     sanitize(s);
     // The cache is only a shortcut: if it is missing or belongs to another terrain, the seed rebuilds it.
     auto heights = readHeights(path + ".height");
-    if (!heights || checksum(heights->data) != expected) heights = generateHeightmap(s.terrain);
+    if (heights && checksum(heights->data) != expected) heights = nullptr;
+    if (!heights) { // the land on screen may already be the right one
+        std::lock_guard lock(mutex_);
+        if (scene_.terrain.sameShape(s.terrain) && (!expected || checksum(heights_->data) == expected)) heights = heights_;
+    }
+    if (!heights) heights = generateHeightmap(s.terrain);
     std::lock_guard lock(mutex_);
     scene_ = std::move(s); heights_ = std::move(heights); originalJson_ = j.dump(); revision_++;
 }

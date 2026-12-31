@@ -56,12 +56,18 @@ class StudioModel(app: Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
     var saved by mutableStateOf<List<String>>(emptyList()); private set
     var busy by mutableStateOf(false); private set
+    /** True while another scene replaces this one; growing its land can take a few seconds. */
+    var opening by mutableStateOf(false); private set
     var ready by mutableStateOf(false); private set
     var problem by mutableStateOf<String?>(null); private set
 
     private var foreground = false
     private var tooHot = false
     private val dir = File(app.filesDir, "scenes").apply { mkdirs() }
+    private val beforeTemplate = File(app.filesDir, "before-template.json")
+    /** The template as it was opened, to tell whether the user has changed it. */
+    private var untouched: SceneState? = null
+    var canGoBack by mutableStateOf(beforeTemplate.exists()); private set
     private val autosave = File(app.filesDir, "autosave.json")
     // One thread keeps engine commands in the order the user made them.
     private val commands = Executors.newSingleThreadExecutor()
@@ -119,9 +125,15 @@ class StudioModel(app: Application) : AndroidViewModel(app) {
     fun add(shape: Shape) {
         if (scene.objects.size >= SceneState.MAX_OBJECTS) { message = "A scene can hold ${SceneState.MAX_OBJECTS} objects."; return }
         val new = when (shape) {
-            Shape.Worm -> SolidObject(shape, finish = Finish.Rock, y = ground(0f, 0f), size = 1.5f, mouth = 1f, teeth = 1f, skin = 1f, turn = .9f) // a little side-on, so the neck shows
+            Shape.Worm -> SolidObject(shape, finish = Finish.Rock, y = ground(0f, 0f), size = 1.5f, a = 1f, b = 1f, c = 1f, turn = .9f) // a little side-on, so the neck shows
             Shape.Walker -> walker()
             Shape.Rock -> SolidObject(shape, finish = Finish.Rock, x = .5f, y = ground(.5f, 5.5f), z = 5.5f, size = .8f)
+            Shape.Block, Shape.Brick -> building(shape, 1f, .5f, .5f)
+            Shape.Arch -> building(shape, .8f, 1f, .2f)
+            Shape.Tower -> building(shape, .35f, 1f, .35f).copy(size = 2.5f, color = listOf(.80f, .79f, .76f))
+            Shape.Column -> building(shape, .2f, 1f, .25f).copy(size = 1.5f, color = listOf(.80f, .79f, .76f))
+            Shape.Hero -> building(shape, 1f, 0f, 0f).copy(size = 1.2f)
+            Shape.Florida -> building(shape, 0f, 0f, 0f).copy(size = 2f, color = listOf(.05f, .45f, .10f))
             else -> { // Plain shapes land on the selected one, ready to be combined with it.
                 val base = scene.objects.getOrNull(selected)
                 SolidObject(shape, x = base?.x ?: 0f, y = base?.y ?: 3.5f, z = base?.z ?: 0f, size = base?.size ?: 1f)
@@ -139,6 +151,11 @@ class StudioModel(app: Application) : AndroidViewModel(app) {
         val x = ((worm?.x ?: 0f) + sin(turn) * ahead + cos(turn) * side).coerceIn(-10f, 10f)
         val z = ((worm?.z ?: 0f) + cos(turn) * ahead - sin(turn) * side).coerceIn(-10f, 10f)
         return SolidObject(Shape.Walker, x = x, y = ground(x, z), z = z, size = .3f, color = listOf(.10f, .11f, .12f), roughness = 1f, turn = turn)
+    }
+    /** Buildings stand in the middle of the land, or on top of the selected spot. */
+    private fun building(shape: Shape, a: Float, b: Float, c: Float): SolidObject {
+        val x = scene.objects.getOrNull(selected)?.x ?: 0f; val z = scene.objects.getOrNull(selected)?.z ?: 0f
+        return SolidObject(shape, x = x, y = ground(x, z), z = z, size = 1.5f, a = a, b = b, c = c, turn = .5f)
     }
     private fun ground(x: Float, z: Float) = groundHeight(heights, x, z, scene.water)
     fun select(i: Int) { selected = if (selected == i) -1 else i }
@@ -158,7 +175,7 @@ class StudioModel(app: Application) : AndroidViewModel(app) {
     fun drag(on: Boolean) { if (dragging != on) { dragging = on; command { setInteractive(on) } } }
     fun chooseQuality(q: Quality) { quality = q; command { setQuality(q) } }
     fun togglePause() { paused = !paused; applyPause() }
-    private fun applyPause() { val stop = paused || !foreground || tooHot; command { setPaused(stop) } }
+    private fun applyPause() { val stop = paused || !foreground || tooHot || opening; command { setPaused(stop) } }
     fun chooseCrop(r: Rect?) { crop = r; command { if (r == null) setCrop(0f, 0f, 1f, 1f) else setCrop(r.left, r.top, r.right, r.bottom) } }
 
     fun onForeground(on: Boolean) {
@@ -198,10 +215,32 @@ class StudioModel(app: Application) : AndroidViewModel(app) {
         "Scene saved"
     }
     fun openScene(name: String) = work { e ->
-        withContext(Dispatchers.IO) { e.load(File(dir, "$name.json").path) }
-        adopt()
+        replaceScene(e, File(dir, "$name.json"))
         null
     }
+    private suspend fun replaceScene(e: ChalbiNativeBridge, file: File) {
+        opening = true; applyPause() // no point drawing the scene being left
+        try {
+            while (edits.tryReceive().isSuccess) Unit // an edit still waiting belongs to the scene being left
+            withContext(Dispatchers.IO) { e.load(file.path) }
+            adopt()
+        } finally { opening = false; applyPause() }
+    }
+    /** Opens a ready-made scene, keeping the user's own one so [goBack] can return to it. */
+    fun openTemplate(t: Template) = work { e ->
+        val keep = scene != untouched
+        val file = withContext(Dispatchers.IO) {
+            if (keep) { e.setScene(scene); e.save(beforeTemplate.path) }
+            File(getApplication<Application>().cacheDir, "template.json").also { f ->
+                getApplication<Application>().assets.open("templates/${t.file}.json").use { from -> f.outputStream().use(from::copyTo) }
+            }
+        }
+        if (keep) canGoBack = true
+        replaceScene(e, file)
+        untouched = scene
+        null
+    }
+    fun goBack() = work { e -> replaceScene(e, beforeTemplate); null }
     fun deleteScene(name: String) {
         File(dir, "$name.json").delete(); File(dir, "$name.json.height").delete()
         refreshSaved()

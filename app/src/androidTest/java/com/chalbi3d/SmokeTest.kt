@@ -14,7 +14,7 @@ class SmokeTest {
     @get:Rule val rule = createAndroidComposeRule<MainActivity>()
 
     private fun waitForPicture() = rule.waitUntil(LIMIT_MS) {
-        rule.onAllNodes(hasText("Pass 0", substring = true) or hasText("Getting ready")).fetchSemanticsNodes().isEmpty()
+        rule.onAllNodes(hasText("Pass 0", substring = true) or hasText("Getting ready") or hasText("Opening scene", substring = true)).fetchSemanticsNodes().isEmpty()
     }
 
     @Test fun launchesAndRenders() = waitForPicture()
@@ -52,6 +52,20 @@ class SmokeTest {
         rule.onNodeWithContentDescription("Dust").performScrollTo().performTouchInput { swipeRight() }
         rule.waitForIdle()
         waitForPicture()
+    }
+
+    @Test fun opensATemplateAndGoesBack() {
+        waitForPicture()
+        rule.onNodeWithText("Scenes").performClick()
+        rule.onNodeWithText("Brick Florida").performScrollTo().performClick()
+        rule.waitUntil(LIMIT_MS) { rule.onAllNodesWithText("Back to my scene").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("Shapes").performClick()
+        rule.waitUntil(LIMIT_MS) { rule.onAllNodesWithText(". Florida", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        waitForPicture()
+        rule.onNodeWithText("Scenes").performClick()
+        rule.onNodeWithText("Back to my scene").performClick()
+        rule.onNodeWithText("Shapes").performClick()
+        rule.waitUntil(LIMIT_MS) { rule.onAllNodesWithText("Add a shape to place it over the land.").fetchSemanticsNodes().isNotEmpty() }
     }
 
     @Test fun exportsToGallery() {

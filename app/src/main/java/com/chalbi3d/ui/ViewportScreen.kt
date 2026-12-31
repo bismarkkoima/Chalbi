@@ -1,6 +1,7 @@
 package com.chalbi3d.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.LocalActivity
@@ -25,6 +26,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -37,8 +40,10 @@ import com.chalbi3d.engine.Shape
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 private enum class Drawer(val label: String, val icon: DrawScope.(Color) -> Unit) {
     LandTab("Land", Glyph.land), Shapes("Shapes", Glyph.solids), Sky("Sky", Glyph.sky), Scenes("Scenes", Glyph.files)
@@ -101,7 +106,7 @@ private enum class Drawer(val label: String, val icon: DrawScope.(Color) -> Unit
             }
             drawer?.let {
                 Spacer(Modifier.height(6.dp))
-                Column(Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(max = 300.dp).background(Ink.panel, RoundedCornerShape(14.dp))
+                Column(Modifier.widthIn(max = 480.dp).fillMaxWidth().heightIn(max = if (it == Drawer.Scenes) 420.dp else 300.dp).background(Ink.panel, RoundedCornerShape(14.dp))
                     .verticalScroll(rememberScrollState()).padding(12.dp), Arrangement.spacedBy(8.dp)) {
                     when (it) {
                         Drawer.LandTab -> LandPanel(model)
@@ -134,6 +139,7 @@ private enum class Drawer(val label: String, val icon: DrawScope.(Color) -> Unit
         LinearProgressIndicator({ if (s == null || s.samples == 0) 0f else s.sample.toFloat() / s.samples }, Modifier.fillMaxWidth(), trackColor = Ink.raised)
         Text(when {
             s == null || !model.ready -> "Getting ready"
+            model.opening -> "Opening scene"
             model.paused -> "Paused at pass ${s.sample} of ${s.samples}"
             s.sample >= s.samples -> "Finished, ${s.samples} passes"
             else -> "Pass ${s.sample} of ${s.samples}"
@@ -238,10 +244,15 @@ private fun DrawScope.drawLines(camera: FloatArray, heights: FloatArray?, scene:
     if (horizon != Offset.Unspecified) drawLine(Ink.sun.copy(alpha = .8f), Offset(0f, horizon.y), Offset(size.width, horizon.y), 1.dp.toPx())
     scene.objects.forEachIndexed { i, o ->
         path.reset()
-        val hx = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> 1.35f; Shape.Worm -> 1.6f; Shape.Walker -> .5f; else -> 1f }
-        val hy = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> .35f; Shape.Worm -> 1.2f; else -> 1f }
-        val middle = if (o.shape == Shape.Worm || o.shape == Shape.Walker) o.y + hy else o.y // both stand on their origin
-        val corner = Array(8) { k -> p.at(o.x + if (k and 1 == 0) -hx else hx, middle + if (k and 2 == 0) -hy else hy, o.z + if (k and 4 == 0) -hx else hx) }
+        val hx = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> 1.35f; Shape.Worm -> 1.6f; Shape.Walker -> .5f; Shape.Hero -> .65f; Shape.Column -> max(o.a, o.c); else -> if (o.shape.sized) o.a else 1f }
+        val hz = o.size * when { o.shape.sized -> o.c; o.shape == Shape.Hero -> .4f; o.shape == Shape.Florida -> .18f; else -> hx / o.size }
+        val hy = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> .35f; Shape.Worm -> 1.2f; Shape.Column -> o.b; else -> if (o.shape.sized) o.b else 1f }
+        val middle = if (o.shape >= Shape.Worm && o.shape != Shape.Rock) o.y + hy else o.y // these stand on their origin
+        val turn = if (o.shape >= Shape.Block) o.turn else 0f
+        val corner = Array(8) { k ->
+            val u = if (k and 1 == 0) -hx else hx; val w = if (k and 4 == 0) -hz else hz
+            p.at(o.x + cos(turn) * u + sin(turn) * w, middle + if (k and 2 == 0) -hy else hy, o.z - sin(turn) * u + cos(turn) * w)
+        }
         for (k in 0 until 8) for (bit in listOf(1, 2, 4)) if (k and bit == 0) segment(corner[k], corner[k or bit])
         drawPath(path, if (i == selected) Ink.sun else Ink.text, style = Stroke((if (i == selected) 2 else 1).dp.toPx()))
     }
@@ -302,17 +313,34 @@ private val swatches = listOf(
         for ((name, c) in swatches) Box(Modifier.size(48.dp).clip(CircleShape).clickable { m.editSelected { it.copy(color = c) } }.semantics { contentDescription = "$name color" }.padding(6.dp)
             .background(Color(c[0].pow(), c[1].pow(), c[2].pow()), CircleShape).border(if (o.color == c) 3.dp else 1.dp, if (o.color == c) Ink.sun else Ink.edge, CircleShape))
     }
-    Dial("Size", o.size, .15f..4f, m::drag) { v -> m.editSelected { it.copy(size = v) } }
-    if (o.shape == Shape.Worm) {
-        Dial("Mouth", o.mouth, 0f..1f, m::drag) { v -> m.editSelected { it.copy(mouth = v) } }
-        Dial("Teeth", o.teeth, 0f..1f, m::drag) { v -> m.editSelected { it.copy(teeth = v) } }
-        Dial("Rough skin", o.skin, 0f..1f, m::drag) { v -> m.editSelected { it.copy(skin = v) } }
+    Dial("Size", o.size, .1f..8f, m::drag) { v -> m.editSelected { it.copy(size = v) } }
+    val (first, second, third) = when {
+        o.shape == Shape.Worm -> Triple("Mouth", "Teeth", "Rough skin")
+        o.shape == Shape.Column -> Triple("Top", "Tallness", "Bottom")
+        o.shape == Shape.Hero -> Triple("Raise arm", null, null)
+        o.shape.sized -> Triple("Width", "Tallness", "Depth")
+        else -> Triple(null, null, null)
     }
+    if (first != null) Dial(first, o.a, 0f..1f, m::drag) { v -> m.editSelected { it.copy(a = v) } }
+    if (second != null) Dial(second, o.b, 0f..1f, m::drag) { v -> m.editSelected { it.copy(b = v) } }
+    if (third != null) Dial(third, o.c, 0f..1f, m::drag) { v -> m.editSelected { it.copy(c = v) } }
     if (o.shape >= Shape.Worm) Dial("Turn", o.turn, -3.14f..3.14f, m::drag) { v -> m.editSelected { it.copy(turn = v) } }
     Dial("Left, right", o.x, -10f..10f, m::drag) { v -> m.editSelected { it.copy(x = v) } }
-    Dial("Up, down", o.y, -1f..9f, m::drag) { v -> m.editSelected { it.copy(y = v) } }
+    Dial("Up, down", o.y, -5f..12f, m::drag) { v -> m.editSelected { it.copy(y = v) } }
     Dial("Near, far", o.z, -10f..10f, m::drag) { v -> m.editSelected { it.copy(z = v) } }
     Key("Delete shape", m::deleteSelected)
+}
+@Composable private fun TemplateCard(t: Template, enabled: Boolean, onOpen: () -> Unit) {
+    val assets = LocalContext.current.assets
+    val picture by produceState<ImageBitmap?>(null, t) {
+        value = withContext(Dispatchers.IO) { runCatching { assets.open("templates/${t.file}.webp").use(BitmapFactory::decodeStream).asImageBitmap() }.getOrNull() }
+    }
+    Column(Modifier.width(104.dp).clip(RoundedCornerShape(10.dp)).clickable(enabled, "Open", Role.Button, onClick = onOpen), Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.size(104.dp).clip(RoundedCornerShape(10.dp)).background(Ink.raised).border(1.dp, Ink.edge, RoundedCornerShape(10.dp))) {
+            picture?.let { Image(it, null, Modifier.fillMaxSize()) }
+        }
+        Text(t.title, color = Ink.text, fontSize = 13.sp, minLines = 2, maxLines = 2)
+    }
 }
 /** Scene colors are linear light; swatches are shown in sRGB. */
 private fun Float.pow() = Math.pow(toDouble(), 1 / 2.2).toFloat()
@@ -321,7 +349,13 @@ private fun Float.pow() = Math.pow(toDouble(), 1 / 2.2).toFloat()
     Choices {
         Key("Save scene", m::saveScene, enabled = !m.busy)
         Key("Reset camera", { m.move(CameraMove.Reset) })
+        if (m.canGoBack) Key("Back to my scene", m::goBack, enabled = !m.busy)
     }
+    for ((group, templates) in templateGroups) {
+        Text(group, color = Ink.text, fontSize = 15.sp)
+        Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) { for (t in templates) TemplateCard(t, !m.busy) { m.openTemplate(t) } }
+    }
+    Text("Your scenes", color = Ink.text, fontSize = 15.sp)
     if (m.saved.isEmpty()) Text("Saved scenes appear here.", color = Ink.quiet, fontSize = 14.sp)
     for (name in m.saved) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         var sure by remember(name) { mutableStateOf(false) }

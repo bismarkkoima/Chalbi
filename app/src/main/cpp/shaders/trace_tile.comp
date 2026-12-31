@@ -2,9 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-const int MAT_DIFFUSE = 0, MAT_CHROME = 1, MAT_GLASS = 2, MAT_ROCK = 3, MAT_TERRAIN = 4, MAT_WATER = 5, MAT_SALT = 6;
+const int MAT_DIFFUSE = 0, MAT_CHROME = 1, MAT_GLASS = 2, MAT_ROCK = 3, MAT_GLOW = 4, MAT_TERRAIN = 5, MAT_WATER = 6, MAT_SALT = 7;
 
-struct Hit { float t; vec3 n; int mat; vec3 color; float rough; bool creature; };
+struct Hit { float t; vec3 n; int mat; vec3 color; float rough; bool creature; vec3 glow; };
 
 // ---- Sky: Rayleigh/Mie-inspired, shared by primary, bounce and fog rays ----
 vec3 skyBase(vec3 d) {
@@ -35,6 +35,12 @@ vec3 sky(vec3 d, bool withSun) {
         float rim = pow(max(dot(d, cam.sunDir.xyz), 0.0), 8.0);
         vec3 cc = cam.sunColor.rgb * (0.30 * lit + 0.14 * rim) + skyBase(vec3(0.0, 1.0, 0.0)) * 0.55;
         c = mix(c, cc, cloud * 0.9);
+    }
+    float night = smoothstep(0.10, -0.03, cam.sunDir.y);
+    if (withSun && night > 0.0 && d.y > 0.0) { // stars
+        vec3 g = d * 170.0, c0 = floor(g);
+        float h = hash3(ivec3(c0));
+        c += night * (1.0 - cloud) * smoothstep(0.0, 0.25, d.y) * step(0.988, h) * smoothstep(0.42, 0.0, length(g - c0 - 0.5)) * (0.25 + 60.0 * (h - 0.988));
     }
     if (withSun) {
         float disc = smoothstep(0.99985, 0.99995, dot(d, cam.sunDir.xyz));
@@ -126,11 +132,10 @@ float solids(vec3 p, out int id) {
             if (cur < best) { best = cur; id = curId; }
             cur = INF; curId = i;
             active_ = (groupMask & (1u << uint(i))) != 0u;
-            if (active_) cur = primitiveDistance(prims[i], p);
-        } else if (active_) {
-            float d = primitiveDistance(prims[i], p);
-            cur = max(cur, op == 1 ? -d : d);
         }
+        if (!active_) continue;
+        float d = primitiveDistance(prims[i], p); // the only call: drivers inline it, and it is large
+        cur = op == 0 ? d : max(cur, op == 1 ? -d : d);
     }
     if (cur < best) { best = cur; id = curId; }
     return best;
@@ -145,29 +150,32 @@ float traceSolids(vec3 ro, vec3 rd, float tMax, out int id) {
         float a, b;
         vec4 s = boundOf(prims[i]);
         if (raySphere(ro, rd, s.xyz, s.w, a, b)) {
-            creature = creature || prims[i].type >= TYPE_WORM;
+            creature = creature || intricate(prims[i].type);
             groupMask |= 1u << uint(i);
             t = min(t, a); tEnd = max(tEnd, b);
         }
     }
     if (groupMask == 0u) return INF;
     tEnd = min(tEnd, tMax);
-    float side = solids(ro, id) < 0.0 ? -1.0 : 1.0; // inside glass we march to the exit
+    float side = 1.0;
     int steps = !creature ? 110 : coarse ? 70 : 170;
     float eps = !creature ? 0.0004 : coarse ? 0.004 : 0.0007;
-    for (int i = 0; i < steps && t < tEnd; i++) {
-        float d = side * solids(ro + rd * t, id);
+    for (int i = -1; i < steps && t < tEnd; i++) {
+        float d = side * solids(i < 0 ? ro : ro + rd * t, id);
+        if (i < 0) { if (d < 0.0) side = -1.0; continue; } // inside glass we march to the exit
         if (d < eps * (1.0 + t)) return id >= 0 ? t : INF;
         t += d;
     }
     return INF;
 }
 vec3 solidNormal(vec3 p) {
-    const vec2 k = vec2(1.0, -1.0);
-    const float e = 0.0012;
+    vec3 n = vec3(0.0);
     int id;
-    return normalize(k.xyy * solids(p + k.xyy * e, id) + k.yyx * solids(p + k.yyx * e, id) +
-                     k.yxy * solids(p + k.yxy * e, id) + k.xxx * solids(p + k.xxx * e, id));
+    for (int i = int(min(pc.imageWidth, 0u)); i < 4; i++) { // a start the compiler can't see keeps it from unrolling
+        vec3 k = 2.0 * vec3(((i + 3) >> 1) & 1, (i >> 1) & 1, i & 1) - 1.0;
+        n += k * solids(p + k * 0.0012, id);
+    }
+    return normalize(n);
 }
 
 // ---- Procedural surfaces ----
@@ -217,8 +225,47 @@ vec3 wormColor(vec3 p, vec3 n, Primitive w) {
     return mix(skin, vec3(0.52, 0.27, 0.11), 0.55 * smoothstep(0.3, 0.9, n.y)); // sand settles on top
 }
 
+// Seams between toy bricks, laid in a running bond, with a slightly different shade per brick.
+vec3 brickColor(vec3 p, vec3 n, Primitive b) {
+    vec3 q = p - b.positionRadius.xyz;
+    q.xz = turned(q.xz, b.detail.w); n.xz = turned(n.xz, b.detail.w);
+    vec3 c = brickCount(b.detail.xyz * b.positionRadius.w);
+    float row = clamp(floor(q.y / LAYER), 0.0, c.y - 1.0);
+    bool top = abs(n.y) > 0.5, alongX = abs(n.x) < abs(n.z);
+    float run = (alongX || top ? q.x : q.z) / STUD + (alongX || top ? c.x : c.z) * 0.5 + 2.0 * mod(row, 2.0);
+    float across = top ? q.z / STUD + c.z * 0.5 : q.y / LAYER;
+    if (top) { across *= 0.5; run += 2.0 * mod(floor(across), 2.0); }
+    vec2 cell = vec2(run * 0.25, across), f = abs(fract(cell) - 0.5);
+    float seam = max(smoothstep(0.488, 0.497, f.x), smoothstep(top ? 0.483 : 0.472, 0.492, f.y));
+    float shade = hash3(ivec3(ivec2(floor(cell)), top ? 40 : alongX ? 41 : 42));
+    return b.colorRough.rgb * (0.90 + 0.16 * shade) * (1.0 - 0.6 * seam);
+}
+// Rows of windows; after sunset about half of them are lit.
+vec3 towerColor(vec3 p, vec3 n, Primitive b, out vec3 glow) {
+    glow = vec3(0.0);
+    vec3 q = p - b.positionRadius.xyz;
+    q.xz = turned(q.xz, b.detail.w); n.xz = turned(n.xz, b.detail.w);
+    float top = 1.84 * b.detail.y * b.positionRadius.w;
+    if (abs(n.y) > 0.5 || q.y > top) return b.colorRough.rgb;
+    vec2 g = vec2(abs(n.x) < abs(n.z) ? q.x : q.z, q.y) / vec2(0.17, 0.24), f = abs(fract(g) - 0.5);
+    if (f.x > 0.33 || f.y > 0.31) return b.colorRough.rgb;
+    float h = hash3(ivec3(ivec2(floor(g)), int(b.positionRadius.x * 37.0 + b.positionRadius.z * 91.0) + (n.x > 0.5 ? 1 : n.x < -0.5 ? 2 : n.z > 0.5 ? 3 : 4)));
+    if (h > 0.62) glow = smoothstep(0.16, 0.0, cam.sunDir.y) * mix(vec3(1.0, 0.55, 0.20), vec3(0.45, 0.75, 1.0), step(0.90, h)) * (0.15 + 0.7 * fract(h * 57.0));
+    return mix(vec3(0.03, 0.05, 0.07), vec3(0.10, 0.16, 0.21), h);
+}
+vec3 floridaColor(vec3 p, Primitive b) {
+    vec3 q = (p - b.positionRadius.xyz);
+    q.xz = turned(q.xz, b.detail.w); q /= b.positionRadius.w;
+    ivec2 c = floridaCell(q);
+    bool land = isLand(c) || q.z > FLA_SEA + 0.03;
+    vec2 f = abs(fract(vec2(q.x + 1.0, q.y) / FLA_CELL) - 0.5);
+    float seam = smoothstep(0.455, 0.49, max(f.x, f.y)), h = hash3(ivec3(c, 6));
+    vec3 col = land ? mix(b.colorRough.rgb, h > 0.72 ? vec3(0.80, 0.42, 0.03) : vec3(0.10, 0.42, 0.08), h > 0.72 ? 1.0 : 0.6 * h) : mix(vec3(0.01, 0.12, 0.42), vec3(0.02, 0.26, 0.56), h);
+    return col * (1.0 - 0.5 * seam);
+}
+
 bool closest(vec3 ro, vec3 rd, out Hit h) {
-    h.t = INF; h.mat = -1; h.rough = 1.0; h.creature = false; h.color = vec3(0.0); h.n = vec3(0, 1, 0);
+    h.t = INF; h.mat = -1; h.rough = 1.0; h.creature = false; h.glow = vec3(0.0); h.color = vec3(0.0); h.n = vec3(0, 1, 0);
     if (cam.vertical.w >= 0.0) {
         float tw = rayPlaneY(ro, rd, 0.0);
         if (tw < 400.0) { h.t = tw; h.mat = MAT_WATER; }
@@ -237,7 +284,13 @@ bool closest(vec3 ro, vec3 rd, out Hit h) {
         h.n = solidNormal(p);
         h.color = h.mat == MAT_ROCK ? strata(p) : prims[id].colorRough.rgb;
         h.rough = prims[id].colorRough.a;
-        h.creature = prims[id].type >= TYPE_WORM;
+        h.creature = intricate(prims[id].type);
+        if (h.mat == MAT_GLOW) h.glow = h.color * 2.2;
+        if (h.mat == MAT_DIFFUSE) {
+            if (prims[id].type == TYPE_BRICK) h.color = brickColor(p, h.n, prims[id]);
+            if (prims[id].type == TYPE_TOWER) h.color = towerColor(p, h.n, prims[id], h.glow);
+            if (prims[id].type == TYPE_FLORIDA) h.color = floridaColor(p, prims[id]);
+        }
         if (prims[id].type == TYPE_ROCK && h.mat == MAT_ROCK && cam.look.x > 0.5)
             h.color = mix(vec3(0.20, 0.09, 0.04), vec3(0.47, 0.25, 0.115), smoothstep(0.3, 0.65, fbm(p * vec3(3.0, 11.0, 3.0), 4))); // desert varnish
         if (prims[id].type == TYPE_WORM && (h.mat == MAT_ROCK || h.mat == MAT_DIFFUSE)) h.color = wormColor(p, h.n, prims[id]);
@@ -316,6 +369,8 @@ vec3 radiance(vec3 ro, vec3 rd) {
         if (h.mat == MAT_WATER) fog = max(fog, smoothstep(60.0, 380.0, h.t));
         sum += thr * fog * skyBase(normalize(vec3(rd.x, max(rd.y, 0.02), rd.z)));
         thr *= 1.0 - fog;
+        sum += thr * h.glow;
+        if (h.mat == MAT_GLOW) return sum;
         vec3 p = ro + rd * h.t;
         bool last = b + 1u >= pc.maxBounces;
         float lift = (h.creature && b > 0u ? 0.012 : h.creature ? 0.004 : 0.002) * (1.0 + 0.3 * h.t);

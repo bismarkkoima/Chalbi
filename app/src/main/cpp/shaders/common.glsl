@@ -88,7 +88,9 @@ bool raySphere(vec3 ro, vec3 rd, vec3 c, float r, out float t0, out float t1) {
     return t1 > 0.0;
 }
 
-const int TYPE_WORM = 4, TYPE_WALKER = 5, TYPE_ROCK = 6;
+const int TYPE_WORM = 4, TYPE_WALKER = 5, TYPE_ROCK = 6, TYPE_BLOCK = 7, TYPE_BRICK = 8, TYPE_COLUMN = 9,
+          TYPE_ARCH = 10, TYPE_TOWER = 11, TYPE_HERO = 12, TYPE_FLORIDA = 13;
+bool intricate(int type) { return type >= TYPE_WORM && type != TYPE_BLOCK && type != TYPE_COLUMN && type != TYPE_ARCH; }
 vec2 turned(vec2 xz, float a) { float c = cos(a), s = sin(a); return vec2(c * xz.x - s * xz.y, s * xz.x + c * xz.y); }
 
 // ---- Giant desert worm. Unit neck radius; rises from its origin and arcs over to face +z ----
@@ -155,6 +157,87 @@ float boulder(vec3 p, float turn) {
     return d * 0.6;
 }
 
+// ---- Building shapes. Each stands on its origin; detail.xyz holds half width, half height, half depth ----
+float box(vec3 p, vec3 e) {
+    vec3 d = abs(p) - e;
+    return length(max(d, 0.0)) + min(max(d.x, max(d.y, d.z)), 0.0);
+}
+float capsule(vec3 p, vec3 a, vec3 b, float ra, float rb) {
+    vec3 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - mix(ra, rb, h);
+}
+float blend(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+
+// Built from toy bricks: whole studs and whole layers at one scale, however large the object is.
+const float STUD = 0.40, LAYER = 0.48;
+vec3 brickCount(vec3 half_) { return max(round(2.0 * half_ / vec3(STUD, LAYER, STUD)), vec3(1.0)); }
+float bricks(vec3 p, vec3 half_) {
+    vec3 n = brickCount(half_), e = n * vec3(STUD, LAYER, STUD) * 0.5;
+    p.y -= e.y;
+    float d = box(p, e - 0.012) - 0.012;
+    vec2 u = p.xz / STUD + n.xz * 0.5, q = (u - clamp(floor(u), vec2(0.0), n.xz - 1.0) - 0.5) * STUD;
+    vec2 w = vec2(length(q) - 0.122, abs(p.y - e.y - 0.04) - 0.045);
+    return min(d, min(max(w.x, w.y), 0.0) + length(max(w, 0.0)));
+}
+// detail: top radius, half height, bottom radius
+float column(vec3 p, vec3 k) {
+    float h = k.y, r1 = k.z, r2 = k.x;
+    vec2 q = vec2(length(p.xz), p.y - h), k1 = vec2(r2, h), k2 = vec2(r2 - r1, 2.0 * h);
+    vec2 ca = vec2(q.x - min(q.x, q.y < 0.0 ? r1 : r2), abs(q.y) - h);
+    vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);
+    return (cb.x < 0.0 && ca.y < 0.0 ? -1.0 : 1.0) * sqrt(min(dot(ca, ca), dot(cb, cb)));
+}
+float arch(vec3 p, vec3 e) {
+    float th = 0.17 * e.x, mid = e.x - th, spring = max(2.0 * e.y - e.x, 0.0);
+    float band = abs((p.y > spring ? length(vec2(p.x, p.y - spring)) : abs(p.x)) - mid) - th;
+    vec3 w = vec3(band, abs(p.z) - e.z, -p.y);
+    return length(max(w, 0.0)) + min(max(w.x, max(w.y, w.z)), 0.0);
+}
+// Skyscraper that steps in twice and ends in a mast.
+float tower(vec3 p, vec3 e) {
+    float h = 2.0 * e.y;
+    float d = box(p - vec3(0, 0.31 * h, 0), vec3(e.x, 0.31 * h, e.z));
+    d = min(d, box(p - vec3(0, 0.42 * h, 0), vec3(0.76 * e.x, 0.42 * h, 0.76 * e.z)));
+    d = min(d, box(p - vec3(0, 0.46 * h, 0), vec3(0.45 * e.x, 0.46 * h, 0.45 * e.z)));
+    return min(d, capsule(p, vec3(0, 0.9 * h, 0), vec3(0, h, 0), 0.05 * e.x, 0.015 * e.x));
+}
+// Caped figure, two units tall. pose 0: fists on hips, 1: one arm raised.
+float hero(vec3 p, float pose, float turn) {
+    p.xz = turned(p.xz, turn);
+    vec3 m = vec3(abs(p.x), p.yz);
+    float legs = min(capsule(m, vec3(0.19, 0.06, 0.02), vec3(0.11, 0.92, 0.0), 0.075, 0.125), capsule(m, vec3(0.20, 0.05, 0.02), vec3(0.23, 0.04, 0.17), 0.065, 0.05));
+    vec3 t = (p - vec3(0, 1.28, 0)) / vec3(0.30 + 0.10 * clamp((p.y - 1.05) * 2.0, 0.0, 1.0), 0.44, 0.19);
+    float body = blend(legs, (length(t) - 1.0) * 0.19, 0.10);
+    vec3 q = p.x > 0.0 && pose > 0.0 ? vec3(m.x, mix(p.y, 3.0 - p.y, pose), p.z) : m; // the raised arm mirrors the resting one upward
+    float arm = min(capsule(q, vec3(0.36, 1.50, 0.0), vec3(0.58, 1.22, -0.04), 0.10, 0.075), capsule(q, vec3(0.58, 1.22, -0.04), mix(vec3(0.30, 1.00, 0.10), vec3(0.50, 0.84, 0.10), p.x > 0.0 ? pose : 0.0), 0.075, 0.065));
+    body = blend(body, arm, 0.07);
+    body = blend(body, capsule(p, vec3(0, 1.55, 0), vec3(0, 1.72, 0.01), 0.10, 0.08), 0.08);
+    body = min(body, length((p - vec3(0, 1.86, 0.02)) / vec3(0.88, 1.12, 1.0)) * 0.88 - 0.125);
+    float drop = clamp((1.60 - p.y) / 1.45, 0.0, 1.0); // cape flares toward the hem
+    float sheet = abs(p.z + 0.17 + 0.30 * drop * drop + (0.05 * drop) * sin(p.x * 14.0)) - 0.018;
+    float cape = max(sheet * 0.7, max(abs(p.x) - 0.33 - 0.30 * drop, abs(p.y - 0.87) - 0.74) * 0.9);
+    return min(body, cape) * 0.85;
+}
+// The state of Florida as a brick mosaic on a blue sea, facing +z. Bit c of row r, counted from the south-west.
+const int FLA = 26;
+const uint florida[FLA] = uint[FLA](0u, 524288u, 7864320u, 8388608u, 14680064u, 15728640u, 16252928u, 16252928u, 33030144u, 33292288u, 10223616u, 16646144u, 16646144u, 16711680u, 8323072u, 8323072u, 8323072u, 4128768u, 4161536u, 2080768u, 2090752u, 2097024u, 1048574u, 1022u, 0u, 0u);
+bool isLand(ivec2 c) { return c.x >= 0 && c.y >= 0 && c.x < FLA && c.y < FLA && ((florida[c.y] >> uint(c.x)) & 1u) != 0u; }
+const float FLA_CELL = 2.0 / float(FLA), FLA_SEA = 0.05, FLA_LAND = 0.17;
+ivec2 floridaCell(vec3 p) { return clamp(ivec2(floor(vec2(p.x + 1.0, p.y) / FLA_CELL)), ivec2(0), ivec2(FLA - 1)); }
+float floridaMap(vec3 p) {
+    float d = box(p - vec3(0, 1, 0), vec3(1, 1, FLA_SEA));
+    if (d > 0.3) return d - 0.2;
+    ivec2 c = floridaCell(p);
+    vec2 at = vec2(p.x + 1.0, p.y) - (vec2(c) + 0.5) * FLA_CELL;
+    float land = FLA_CELL;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++)
+        if (isLand(c + ivec2(i, j))) land = min(land, box(vec3(at - vec2(i, j) * FLA_CELL, p.z), vec3(0.5 * FLA_CELL, 0.5 * FLA_CELL, FLA_LAND)));
+    float face = isLand(c) ? FLA_LAND : FLA_SEA;
+    vec2 w = vec2(length(at) - 0.3 * FLA_CELL, abs(p.z - face - 0.008) - 0.009);
+    return min(min(d, land), min(max(w.x, w.y), 0.0) + length(max(w, 0.0)));
+}
+
 // ---- Primitive library ----
 // Sphere that holds the whole shape: center, radius.
 vec4 boundOf(Primitive q) {
@@ -162,6 +245,13 @@ vec4 boundOf(Primitive q) {
     if (q.type == TYPE_WORM) { vec2 f = turned(vec2(0.0, 0.5), -q.detail.w); return vec4(b.xyz + vec3(f.x, 0.55, f.y) * b.w, 2.5 * b.w); }
     if (q.type == TYPE_WALKER) return vec4(b.xyz + vec3(0.0, b.w, 0.0), 1.3 * b.w);
     if (q.type == TYPE_ROCK) return vec4(b.xyz + vec3(0.0, 0.15 * b.w, 0.0), 1.55 * b.w);
+    vec3 e = q.detail.xyz * b.w;
+    if (q.type == TYPE_HERO) return vec4(b.xyz + vec3(0.0, 1.05 * b.w, 0.0), 1.45 * b.w);
+    if (q.type == TYPE_FLORIDA) return vec4(b.xyz + vec3(0.0, b.w, 0.0), 1.45 * b.w);
+    if (q.type == TYPE_COLUMN) return vec4(b.xyz + vec3(0.0, e.y, 0.0), length(vec2(max(e.x, e.z), e.y)) + 0.01);
+    if (q.type == TYPE_BRICK) { e = brickCount(e) * vec3(STUD, LAYER, STUD) * 0.5; return vec4(b.xyz + vec3(0.0, e.y, 0.0), length(e) + 0.1); }
+    if (q.type == TYPE_ARCH) e.y = max(e.y, 0.5 * e.x);
+    if (q.type >= TYPE_BLOCK) return vec4(b.xyz + vec3(0.0, e.y, 0.0), length(e) + 0.02);
     return vec4(b.xyz, 1.42 * b.w);
 }
 float primitiveDistance(Primitive q, vec3 p) {
@@ -183,5 +273,16 @@ float primitiveDistance(Primitive q, vec3 p) {
     if (q.type == TYPE_WORM) return worm(p / r, q.detail) * r;
     if (q.type == TYPE_WALKER) return walker(p / r, q.detail.w) * r;
     if (q.type == TYPE_ROCK) return boulder(p / r, q.detail.w) * r;
+    if (q.type == TYPE_HERO) return hero(p / r, q.detail.x, q.detail.w) * r;
+    if (q.type >= TYPE_BLOCK) {
+        vec3 e = max(q.detail.xyz * r, vec3(0.01));
+        if (q.type == TYPE_COLUMN) return column(p, e);
+        p.xz = turned(p.xz, q.detail.w);
+        if (q.type == TYPE_BLOCK) return box(p - vec3(0.0, e.y, 0.0), e);
+        if (q.type == TYPE_BRICK) return bricks(p, e);
+        if (q.type == TYPE_ARCH) return arch(p, e);
+        if (q.type == TYPE_TOWER) return tower(p, e);
+        return floridaMap(p / r) * r;
+    }
     return length(vec2(length(p.xz) - r, p.y)) - 0.35 * r; // torus
 }

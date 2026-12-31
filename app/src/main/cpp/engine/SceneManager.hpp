@@ -22,7 +22,7 @@ struct alignas(16) CameraUBO {
 struct alignas(16) Primitive {
     float positionRadius[4], colorRough[4];
     int32_t type, boolOp, materialId, pad;
-    float detail[4]; // worm: mouth, teeth, rough skin (0..1), turn (radians); walker: turn only
+    float detail[4]; // worm: mouth, teeth, rough skin (0..1), turn (radians); buildings: half width, height, depth, turn; column: top radius, half height, bottom radius
 };
 static_assert(sizeof(PushConstants) == 32 && offsetof(PushConstants, sampleIndex) == 16);
 static_assert(sizeof(CameraUBO) == 112 && offsetof(CameraUBO, sunDir) == 64);
