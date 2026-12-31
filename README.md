@@ -9,6 +9,8 @@ The renderer is C++20 on Vulkan compute. The interface is Kotlin and Jetpack Com
 - Four landscapes grown from a seed, with height, roughness and erosion controls
 - Sea with reflections and depth, or a drained salt flat
 - Spheres, boxes, cones and rings that can be added, cut away or intersected, in matte, chrome, glass or rock
+- A giant desert worm with sliders for its mouth, teeth, skin and direction, and robed walkers and weathered rocks to show its scale
+- Orange dunes that run to the horizon, and wind-blown dust
 - Sky with sun position, haze and clouds
 - Quick preview while the camera moves, then a picture that sharpens pass by pass
 - Draft, Balanced and Ultra quality, rendering of a selected area, guide lines and a small live preview

@@ -99,8 +99,8 @@ std::shared_ptr<const Heightmap> generateHeightmap(const TerrainParams& p, uint3
             const float u = (x + 0.5f) / n, v = (y + 0.5f) / n, cx = u * 2 - 1, cy = v * 2 - 1;
             const float px = u * 4.2f, py = v * 4.2f;
             const float warp = fbm(px * 0.8f + 5, py * 0.8f, seed + 100, 3, 0.5f);
-            // Every preset sinks below the sea before the map edge, so the edge is never seen.
-            const float edge = 1 - smooth(0.72f, 0.97f, std::max(std::fabs(cx), std::fabs(cy)) + 0.10f * warp);
+            // Lands sink below the sea before the map edge, so the edge is never seen. Dunes repeat, mirrored, to the horizon.
+            const float edge = static_cast<TerrainPreset>(p.preset) == TerrainPreset::Dunes ? 1.f : 1 - smooth(0.72f, 0.97f, std::max(std::fabs(cx), std::fabs(cy)) + 0.10f * warp);
             float e = 0;
             switch (static_cast<TerrainPreset>(p.preset)) {
                 case TerrainPreset::Coast: {
@@ -111,11 +111,16 @@ std::shared_ptr<const Heightmap> generateHeightmap(const TerrainParams& p, uint3
                 case TerrainPreset::Ridges:
                     e = 0.24f + 0.80f * ridged(px * 0.75f + 0.5f * warp, py * 0.75f + 0.3f * warp, seed, 10, gain) - 0.10f;
                     break;
-                case TerrainPreset::Dunes: {
-                    const float phase = (px * 0.9f + py * 0.35f) * 2.6f + 2.2f * warp;
-                    const float t = phase - std::floor(phase);
-                    const float crest = t < 0.72f ? smooth(0, 0.72f, t) : 1 - smooth(0.72f, 1, t); // long windward, short slip face
-                    e = 0.31f + crest * (0.10f + 0.08f * fbm(px, py, seed + 20, 2, 0.5f)) + 0.12f * fbm(px * 0.5f, py * 0.5f, seed + 9, 2, 0.5f);
+                case TerrainPreset::Dunes: { // long windward climb, knife crest, steep slip face
+                    const float x = cx * kTerrainHalf, z = cy * kTerrainHalf;
+                    auto dune = [&](float dx, float wave, float bend, uint32_t salt) {
+                        const float phase = (dx * 0.93f + z * 0.36f) / wave + bend * fbm(dx / wave * 0.55f, z / wave * 0.55f, seed + salt, 3, 0.45f);
+                        const float t = phase - std::floor(phase), up = t / 0.74f, down = (1 - t) / 0.26f;
+                        const float crest = t < 0.74f ? up * up * (1.55f - 0.55f * up) : down * (0.86f + 0.14f * down);
+                        return crest * std::clamp(0.62f + 1.1f * fbm(dx / wave * 0.42f + 9, z / wave * 0.42f, seed + salt + 40, 2, 0.5f), 0.12f, 1.25f);
+                    };
+                    const float big = dune(x, 5.2f, 1.25f, 0), small = dune(x + 0.4f * z, 1.55f, 0.9f, 7);
+                    e = kSeaLevel - 0.02f + 0.31f * big + 0.065f * p.roughness * small * (0.35f + 0.65f * big) + 0.09f * fbm(x * 0.13f, z * 0.13f, seed + 3, 3, 0.5f);
                     break;
                 }
                 default: {
@@ -160,6 +165,7 @@ static void sanitize(Scene& s) {
     e.haze = finite(e.haze, 0, 1, 0.12f);
     e.clouds = finite(e.clouds, 0, 1, 0.45f);
     e.exposure = finite(e.exposure, 0.1f, 5, 1);
+    e.dust = finite(e.dust, 0, 1, 0);
     auto& c = s.camera;
     c.yaw = std::remainder(finite(c.yaw, -1e4f, 1e4f, 0.5f), 6.2831853f);
     c.pitch = finite(c.pitch, -0.15f, 1.45f, 0.24f);
@@ -172,8 +178,10 @@ static void sanitize(Scene& s) {
         for (int i = 0; i < 3; i++) p.positionRadius[i] = finite(p.positionRadius[i], -50, 50, 0);
         p.positionRadius[3] = finite(p.positionRadius[3], 0.05f, 10, 1);
         for (float& v : p.colorRough) v = finite(v, 0, 1, 0.5f);
-        p.type = std::clamp(p.type, 0, 3); p.boolOp = std::clamp(p.boolOp, 0, 2); p.materialId = std::clamp(p.materialId, 0, 3);
+        p.type = std::clamp(p.type, 0, 6); p.boolOp = std::clamp(p.boolOp, 0, 2); p.materialId = std::clamp(p.materialId, 0, 3);
         p.pad = 0;
+        for (int i = 0; i < 3; i++) p.detail[i] = finite(p.detail[i], 0, 1, 1);
+        p.detail[3] = finite(p.detail[3], -7, 7, 0);
     }
 }
 
@@ -226,8 +234,10 @@ CameraUBO SceneManager::buildUniforms(const Scene& s, const Heightmap& h, float 
     Vec3 eye;
     for (int i = 0; i < 3; i++) eye[i] = c.target[i] + back[i] * c.distance;
     float ground = s.env.water ? 0.f : -kSeaLevel * s.terrain.height;
-    if (std::max(std::fabs(eye[0]), std::fabs(eye[2])) < kTerrainHalf)
-        ground = std::max(ground, (h.sample(eye[0], eye[2]) - kSeaLevel) * s.terrain.height);
+    const bool endless = static_cast<TerrainPreset>(s.terrain.preset) == TerrainPreset::Dunes;
+    auto fold = [](float w) { return std::fabs(std::remainder(w + kTerrainHalf, 4 * kTerrainHalf)) - kTerrainHalf; }; // mirrored repeat
+    if (endless || std::max(std::fabs(eye[0]), std::fabs(eye[2])) < kTerrainHalf)
+        ground = std::max(ground, (h.sample(fold(eye[0]), fold(eye[2])) - kSeaLevel) * s.terrain.height);
     eye[1] = std::max(eye[1], ground + 0.2f);
     const Vec3 right{std::cos(c.yaw), 0, -std::sin(c.yaw)};
     const Vec3 up{back[1] * right[2], back[2] * right[0] - back[0] * right[2], -back[1] * right[0]}; // back x right
@@ -253,6 +263,8 @@ CameraUBO SceneManager::buildUniforms(const Scene& s, const Heightmap& h, float 
     u.vertical[3] = e.water ? 1.f : -1.f;
     u.sunDir[3] = e.exposure;
     u.sunColor[3] = static_cast<float>(s.primitives.size());
+    u.look[0] = endless ? 1.f : 0.f;
+    u.look[1] = e.dust * e.dust * 0.12f;
     return u;
 }
 
@@ -299,13 +311,14 @@ void SceneManager::save(const std::string& path) const {
     for (const auto& p : s.primitives)
         objects.push_back({{"type", p.type}, {"op", p.boolOp}, {"material", p.materialId},
                            {"position", {p.positionRadius[0], p.positionRadius[1], p.positionRadius[2]}}, {"radius", p.positionRadius[3]},
-                           {"color", {p.colorRough[0], p.colorRough[1], p.colorRough[2]}}, {"roughness", p.colorRough[3]}});
+                           {"color", {p.colorRough[0], p.colorRough[1], p.colorRough[2]}}, {"roughness", p.colorRough[3]},
+                           {"detail", {p.detail[0], p.detail[1], p.detail[2], p.detail[3]}}});
     // update(..., true) merges into nested objects, which keeps unknown keys. Objects are user-edited, so replaced whole.
     j.update({{"format", "chalbi-scene"}, {"schemaVersion", kSceneVersion},
               {"terrain", {{"preset", s.terrain.preset}, {"seed", s.terrain.seed}, {"height", s.terrain.height},
                            {"roughness", s.terrain.roughness}, {"erosion", s.terrain.erosion}, {"checksum", sum}}},
               {"environment", {{"sunAzimuth", s.env.sunAzimuth}, {"sunElevation", s.env.sunElevation}, {"haze", s.env.haze},
-                               {"clouds", s.env.clouds}, {"exposure", s.env.exposure}, {"water", s.env.water}}},
+                               {"clouds", s.env.clouds}, {"exposure", s.env.exposure}, {"water", s.env.water}, {"dust", s.env.dust}}},
               {"camera", {{"target", s.camera.target}, {"yaw", s.camera.yaw}, {"pitch", s.camera.pitch},
                           {"distance", s.camera.distance}, {"fov", s.camera.fov}}}}, true);
     j["objects"] = std::move(objects);
@@ -330,13 +343,14 @@ void SceneManager::load(const std::string& path) {
         s.terrain = {t.at("preset"), t.at("seed"), t.at("height"), t.at("roughness"), t.at("erosion")};
         expected = t.value("checksum", 0u);
         const auto& e = j.at("environment");
-        s.env = {e.at("sunAzimuth"), e.at("sunElevation"), e.at("haze"), e.at("clouds"), e.at("exposure"), e.at("water")};
+        s.env = {e.at("sunAzimuth"), e.at("sunElevation"), e.at("haze"), e.at("clouds"), e.at("exposure"), e.at("water"), e.value("dust", 0.f)};
         const auto& c = j.at("camera");
         s.camera = {c.at("target"), c.at("yaw"), c.at("pitch"), c.at("distance"), c.at("fov")};
         for (const auto& o : j.at("objects")) {
             const Vec3 p = o.at("position"), k = o.at("color");
+            const auto d = o.value("detail", std::array<float, 4>{}); // absent in scenes saved before worms and walkers
             s.primitives.push_back({{p[0], p[1], p[2], o.at("radius")}, {k[0], k[1], k[2], o.at("roughness")},
-                                    o.at("type"), o.at("op"), o.at("material"), 0});
+                                    o.at("type"), o.at("op"), o.at("material"), 0, {d[0], d[1], d[2], d[3]}});
         }
     } catch (const json::exception&) {
         throw std::runtime_error("That scene file is damaged.");

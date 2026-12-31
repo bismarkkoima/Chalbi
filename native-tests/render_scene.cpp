@@ -1,5 +1,5 @@
 // Renders a demo scene to a PPM file on any desktop Vulkan driver:
-//   render_scene out.ppm [preset 0-3] [samples] [objects 0|1] [sun elevation] [width] [height]
+//   render_scene out.ppm [preset 0-3] [samples] [objects 0-2, 2 = worm and walkers] [sun elevation] [width] [height] [dust]
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -13,9 +13,13 @@ int main(int argc, char** argv) {
     Engine engine(false);
     TerrainParams t; t.preset = static_cast<int>(arg(2, 0));
     Environment e; e.sunElevation = static_cast<float>(arg(5, 0.5));
-    if (t.preset == 3) e.water = false;
+    if (t.preset == 3) { e.water = false; e.dust = static_cast<float>(arg(8, 0.35)); }
     std::vector<Primitive> p;
-    if (arg(4, 0) > 0) {
+    if (arg(4, 0) == 2) {
+        p.push_back({{0, 0.2f, 0, 1.5f}, {0.5f, 0.5f, 0.5f, 1}, 4, 0, 3, 0, {1, 1, 1, 0.5f}});
+        for (float side : {0.f, 0.55f}) p.push_back({{2.23f + 0.88f * side, 0.35f, 4.08f - 0.48f * side, 0.3f}, {0.05f, 0.05f, 0.05f, 1}, 5, 0, 0, 0, {0, 0, 0, 0.5f}});
+        p.push_back({{0.5f, 0.2f, 5.5f, 0.8f}, {0.5f, 0.5f, 0.5f, 1}, 6, 0, 3, 0, {}});
+    } else if (arg(4, 0) > 0) {
         p.push_back({{-1.8f, 2.6f, 5.6f, 0.9f}, {0.95f, 0.93f, 0.9f, 0.02f}, 0, 0, 1, 0});
         p.push_back({{0.6f, 2.5f, 6.0f, 0.8f}, {0.8f, 0.95f, 0.95f, 0.f}, 0, 0, 2, 0});
         p.push_back({{2.6f, 2.5f, 4.8f, 1.0f}, {0.75f, 0.3f, 0.12f, 1.f}, 1, 0, 0, 0});

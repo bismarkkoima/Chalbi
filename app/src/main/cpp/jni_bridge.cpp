@@ -45,7 +45,7 @@ std::string toString(JNIEnv* env, jstring s) {
     if (c) env->ReleaseStringUTFChars(s, c);
     return out;
 }
-constexpr size_t kHeader = 11, kObject = 11; // keep in step with SceneState.kt
+constexpr size_t kHeader = 12, kObject = 15; // keep in step with SceneState.kt
 } // namespace
 
 #define JNI(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_chalbi3d_engine_ChalbiNativeBridge_##name
@@ -91,11 +91,12 @@ JNI(void, nativeSetScene)(JNIEnv* env, jobject, jlong h, jfloatArray packed) {
     guarded(env, [&] {
         if (v.size() < kHeader || (v.size() - kHeader) % kObject) throw std::runtime_error("Bad scene data.");
         TerrainParams t{static_cast<int>(v[0]), static_cast<uint32_t>(v[1]), v[2], v[3], v[4]};
-        Environment e{v[5], v[6], v[7], v[8], v[9], v[10] > 0.5f};
+        Environment e{v[5], v[6], v[7], v[8], v[9], v[10] > 0.5f, v[11]};
         std::vector<Primitive> p;
         for (size_t i = kHeader; i < v.size(); i += kObject) {
             const float* o = &v[i];
-            p.push_back({{o[3], o[4], o[5], o[6]}, {o[7], o[8], o[9], o[10]}, static_cast<int>(o[0]), static_cast<int>(o[1]), static_cast<int>(o[2]), 0});
+            p.push_back({{o[3], o[4], o[5], o[6]}, {o[7], o[8], o[9], o[10]}, static_cast<int>(o[0]), static_cast<int>(o[1]), static_cast<int>(o[2]), 0,
+                         {o[11], o[12], o[13], o[14]}});
         }
         at(h).engine.scene().setScene(t, e, std::move(p));
         at(h).engine.sceneChanged();
@@ -104,11 +105,12 @@ JNI(void, nativeSetScene)(JNIEnv* env, jobject, jlong h, jfloatArray packed) {
 JNI(jfloatArray, nativeGetScene)(JNIEnv* env, jobject, jlong h) {
     const auto s = at(h).engine.scene().snapshot().scene;
     std::vector<float> v{static_cast<float>(s.terrain.preset), static_cast<float>(s.terrain.seed), s.terrain.height, s.terrain.roughness,
-                         s.terrain.erosion, s.env.sunAzimuth, s.env.sunElevation, s.env.haze, s.env.clouds, s.env.exposure, s.env.water ? 1.f : 0.f};
+                         s.terrain.erosion, s.env.sunAzimuth, s.env.sunElevation, s.env.haze, s.env.clouds, s.env.exposure, s.env.water ? 1.f : 0.f, s.env.dust};
     for (const auto& p : s.primitives) {
         v.insert(v.end(), {static_cast<float>(p.type), static_cast<float>(p.boolOp), static_cast<float>(p.materialId)});
         v.insert(v.end(), p.positionRadius, p.positionRadius + 4);
         v.insert(v.end(), p.colorRough, p.colorRough + 4);
+        v.insert(v.end(), p.detail, p.detail + 4);
     }
     return toJava(env, v);
 }

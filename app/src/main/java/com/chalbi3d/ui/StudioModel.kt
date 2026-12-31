@@ -25,9 +25,21 @@ import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.random.Random
 
 const val WIRE_GRID = 49
+
+/** Height of the land, or of the sea over it, from a WIRE_GRID square of samples covering -10 to 10. */
+fun groundHeight(heights: FloatArray?, x: Float, z: Float, water: Boolean): Float {
+    if (heights == null || heights.size != WIRE_GRID * WIRE_GRID) return 0f
+    fun cell(w: Float) = ((w + 10) / 20 * (WIRE_GRID - 1)).coerceIn(0f, WIRE_GRID - 1.001f)
+    val u = cell(x); val v = cell(z); val i = u.toInt(); val j = v.toInt()
+    fun row(r: Int) = heights[r * WIRE_GRID + i] * (1 - (u - i)) + heights[r * WIRE_GRID + i + 1] * (u - i)
+    val land = row(j) * (1 - (v - j)) + row(j + 1) * (v - j)
+    return if (water) maxOf(land, 0f) else land
+}
 
 enum class ViewMode(val label: String) { Picture("Picture"), Both("Picture + lines"), Lines("Lines") }
 
@@ -101,16 +113,34 @@ class StudioModel(app: Application) : AndroidViewModel(app) {
         scene = change(scene)
         edits.trySend(scene)
     }
-    fun pickLand(land: Land) = edit { it.copy(land = land, water = land != Land.Dunes) }
+    fun pickLand(land: Land) = edit { it.copy(land = land, water = land != Land.Dunes, dust = if (land == Land.Dunes) .35f else 0f) }
     fun newSeed() = edit { it.copy(seed = Random.nextInt(1, SceneState.MAX_SEED)) }
 
     fun add(shape: Shape) {
         if (scene.objects.size >= SceneState.MAX_OBJECTS) { message = "A scene can hold ${SceneState.MAX_OBJECTS} objects."; return }
-        // New shapes land on the selected one, ready to be combined with it.
-        val base = scene.objects.getOrNull(selected)
-        edit { it.copy(objects = it.objects + SolidObject(shape, x = base?.x ?: 0f, y = base?.y ?: 3.5f, z = base?.z ?: 0f, size = base?.size ?: 1f)) }
+        val new = when (shape) {
+            Shape.Worm -> SolidObject(shape, finish = Finish.Rock, y = ground(0f, 0f), size = 1.5f, mouth = 1f, teeth = 1f, skin = 1f, turn = .9f) // a little side-on, so the neck shows
+            Shape.Walker -> walker()
+            Shape.Rock -> SolidObject(shape, finish = Finish.Rock, x = .5f, y = ground(.5f, 5.5f), z = 5.5f, size = .8f)
+            else -> { // Plain shapes land on the selected one, ready to be combined with it.
+                val base = scene.objects.getOrNull(selected)
+                SolidObject(shape, x = base?.x ?: 0f, y = base?.y ?: 3.5f, z = base?.z ?: 0f, size = base?.size ?: 1f)
+            }
+        }
+        edit { it.copy(objects = it.objects + new) }
         selected = scene.objects.lastIndex
     }
+    /** Walkers line up in front of the newest worm's mouth, or in the middle of the land without one. */
+    private fun walker(): SolidObject {
+        val worm = scene.objects.lastOrNull { it.shape == Shape.Worm }
+        val side = scene.objects.count { it.shape == Shape.Walker }.let { n -> (n + 1) / 2 * if (n % 2 == 0) -.55f else .55f }
+        val ahead = if (worm == null) 0f else 3.1f * worm.size
+        val turn = worm?.turn ?: .5f
+        val x = ((worm?.x ?: 0f) + sin(turn) * ahead + cos(turn) * side).coerceIn(-10f, 10f)
+        val z = ((worm?.z ?: 0f) + cos(turn) * ahead - sin(turn) * side).coerceIn(-10f, 10f)
+        return SolidObject(Shape.Walker, x = x, y = ground(x, z), z = z, size = .3f, color = listOf(.10f, .11f, .12f), roughness = 1f, turn = turn)
+    }
+    private fun ground(x: Float, z: Float) = groundHeight(heights, x, z, scene.water)
     fun select(i: Int) { selected = if (selected == i) -1 else i }
     fun editSelected(change: (SolidObject) -> SolidObject) {
         val i = selected

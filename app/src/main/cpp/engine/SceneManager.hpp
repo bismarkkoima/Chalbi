@@ -17,14 +17,16 @@ struct alignas(16) PushConstants {
 struct alignas(16) CameraUBO {
     float origin[4], lowerLeft[4], horizontal[4], vertical[4];
     float sunDir[4], sunColor[4];
+    float look[4]; // endless orange dunes 0 or 1, dust density
 };
 struct alignas(16) Primitive {
     float positionRadius[4], colorRough[4];
     int32_t type, boolOp, materialId, pad;
+    float detail[4]; // worm: mouth, teeth, rough skin (0..1), turn (radians); walker: turn only
 };
 static_assert(sizeof(PushConstants) == 32 && offsetof(PushConstants, sampleIndex) == 16);
-static_assert(sizeof(CameraUBO) == 96 && offsetof(CameraUBO, sunDir) == 64);
-static_assert(sizeof(Primitive) == 48 && offsetof(Primitive, type) == 32);
+static_assert(sizeof(CameraUBO) == 112 && offsetof(CameraUBO, sunDir) == 64);
+static_assert(sizeof(Primitive) == 64 && offsetof(Primitive, type) == 32 && offsetof(Primitive, detail) == 48);
 
 constexpr float kTerrainHalf = 10.f; // TERRAIN_HALF
 constexpr float kSeaLevel = 0.25f;   // SEA_LEVEL
@@ -46,6 +48,7 @@ struct Environment {
     float sunAzimuth = 0.9f, sunElevation = 0.5f; // radians
     float haze = 0.12f, clouds = 0.45f, exposure = 1.f;
     bool water = true;
+    float dust = 0;
 };
 struct Camera {
     std::array<float, 3> target{0.f, 0.7f, 0.f};

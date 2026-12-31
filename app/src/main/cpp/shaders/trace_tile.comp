@@ -4,7 +4,7 @@
 
 const int MAT_DIFFUSE = 0, MAT_CHROME = 1, MAT_GLASS = 2, MAT_ROCK = 3, MAT_TERRAIN = 4, MAT_WATER = 5, MAT_SALT = 6;
 
-struct Hit { float t; vec3 n; int mat; vec3 color; float rough; };
+struct Hit { float t; vec3 n; int mat; vec3 color; float rough; bool creature; };
 
 // ---- Sky: Rayleigh/Mie-inspired, shared by primary, bounce and fog rays ----
 vec3 skyBase(vec3 d) {
@@ -43,6 +43,34 @@ vec3 sky(vec3 d, bool withSun) {
     return c;
 }
 
+// ---- Wind-blown dust: hugs the ground and billows around the first worm ----
+vec3 dustColor() { return cam.sunColor.rgb * vec3(0.20, 0.115, 0.055) + skyBase(vec3(0.0, 0.05, 1.0)) * vec3(0.30, 0.20, 0.12); }
+float dust(vec3 ro, vec3 rd, float t) { // opacity between ro and t
+    if (cam.look.y <= 0.0) return 0.0;
+    float end = min(t, 60.0), sum = 0.0, j = rand01();
+    for (int i = 0; i < 5; i++) {
+        float a = (float(i) + j) / 5.0;
+        vec3 p = ro + rd * end * a * a;
+        float n = fbm(p * vec3(0.42, 1.3, 0.42), 3);
+        sum += end * 0.4 * a * exp(-max(p.y, 0.0) * 1.15) * (0.25 + 2.6 * smoothstep(0.32, 0.72, n));
+    }
+    for (int k = 0; k < int(cam.sunColor.w); k++) {
+        if (prims[k].type != TYPE_WORM || prims[k].boolOp != 0) continue;
+        vec4 b = prims[k].positionRadius;
+        vec2 ahead = turned(vec2(0.0, 0.45), -prims[k].detail.w);
+        vec3 c = b.xyz + vec3(ahead.x, 0.22, ahead.y) * b.w;
+        float near = dot(c - ro, rd) - 2.6 * b.w, span = 5.2 * b.w;
+        for (int i = 0; i < 4; i++) {
+            float s = near + span * (float(i) + j) / 4.0;
+            if (s < 0.0 || s > t) continue;
+            vec3 p = (ro + rd * s - c) / b.w, q = p * vec3(0.62, 1.25, 0.8);
+            sum += span * 3.2 * smoothstep(0.34, 0.70, fbm(p * vec3(1.5, 1.7, 1.5), 4)) * exp(-dot(q, q));
+        }
+        break;
+    }
+    return 1.0 - exp(-(sum * 0.9 + 0.35 * t) * cam.look.y);
+}
+
 // ---- Terrain ----
 float terrainY(vec2 xz) {
     float h = textureLod(heightMap, xz / (2.0 * TERRAIN_HALF) + 0.5, 0.0).r;
@@ -50,12 +78,16 @@ float terrainY(vec2 xz) {
 }
 float traceTerrain(vec3 ro, vec3 rd, float tMax) {
     float amp = cam.origin.w, t0, t1;
-    vec3 lo = vec3(-TERRAIN_HALF, -SEA_LEVEL * amp - 0.01, -TERRAIN_HALF);
-    vec3 hi = vec3(TERRAIN_HALF, (1.0 - SEA_LEVEL) * amp + 0.01, TERRAIN_HALF);
+    bool endless = cam.look.x > 0.5;
+    float reach = endless ? 60.0 : TERRAIN_HALF;
+    vec3 lo = vec3(-reach, -SEA_LEVEL * amp - 0.01, -reach);
+    vec3 hi = vec3(reach, (endless ? 0.56 : 1.0 - SEA_LEVEL) * amp + 0.01, reach);
+    int steps = endless ? 330 : 220;
+    vec3 pace = endless ? vec3(0.5, 0.003, 0.0022) : vec3(0.42, 0.006, 0.0012);
     if (!rayBox(ro, rd, lo, hi, t0, t1)) return INF;
     t1 = min(t1, tMax);
     float t = t0, prev = t0;
-    for (int i = 0; i < 220 && t < t1; i++) {
+    for (int i = 0; i < steps && t < t1; i++) {
         vec3 p = ro + rd * t;
         float dh = p.y - terrainY(p.xz);
         if (dh < 0.0) {
@@ -70,7 +102,7 @@ float traceTerrain(vec3 ro, vec3 rd, float tMax) {
             return a;
         }
         prev = t;
-        t += max(dh * 0.42, 0.006 + 0.0012 * t);
+        t += max(dh * pace.x, pace.y + pace.z * t);
     }
     return INF;
 }
@@ -107,10 +139,13 @@ float traceSolids(vec3 ro, vec3 rd, float tMax, out int id) {
     int n = int(cam.sunColor.w);
     float t = INF, tEnd = 0.0;
     groupMask = 0u; id = -1;
+    bool creature = false; // intricate shapes need more, coarser steps
     for (int i = 0; i < n; i++) {
         if (prims[i].boolOp != 0) continue;
         float a, b;
-        if (raySphere(ro, rd, prims[i].positionRadius.xyz, prims[i].positionRadius.w * 1.42, a, b)) {
+        vec4 s = boundOf(prims[i]);
+        if (raySphere(ro, rd, s.xyz, s.w, a, b)) {
+            creature = creature || prims[i].type >= TYPE_WORM;
             groupMask |= 1u << uint(i);
             t = min(t, a); tEnd = max(tEnd, b);
         }
@@ -118,9 +153,11 @@ float traceSolids(vec3 ro, vec3 rd, float tMax, out int id) {
     if (groupMask == 0u) return INF;
     tEnd = min(tEnd, tMax);
     float side = solids(ro, id) < 0.0 ? -1.0 : 1.0; // inside glass we march to the exit
-    for (int i = 0; i < 110 && t < tEnd; i++) {
+    int steps = !creature ? 110 : coarse ? 70 : 170;
+    float eps = !creature ? 0.0004 : coarse ? 0.004 : 0.0007;
+    for (int i = 0; i < steps && t < tEnd; i++) {
         float d = side * solids(ro + rd * t, id);
-        if (d < 0.0004 * (1.0 + t)) return id >= 0 ? t : INF;
+        if (d < eps * (1.0 + t)) return id >= 0 ? t : INF;
         t += d;
     }
     return INF;
@@ -140,7 +177,13 @@ vec3 strata(vec3 p) {
     vec3 c = mix(vec3(0.20, 0.155, 0.13), vec3(0.47, 0.35, 0.26), smoothstep(0.25, 0.65, band));
     return mix(c, vec3(0.30, 0.29, 0.29), 0.45 * smoothstep(0.4, 0.65, fbm(p * 4.0 + 7.0, 3)));
 }
+vec3 orangeSand(vec3 p, float up) {
+    vec3 c = mix(vec3(0.50, 0.180, 0.045), vec3(0.66, 0.275, 0.080), smoothstep(0.25, 0.7, fbm(p * 1.1, 4)));
+    c = mix(c, vec3(0.34, 0.145, 0.055), 0.35 * smoothstep(0.93, 0.78, up)); // darker grains on slip faces
+    return c * (0.93 + 0.14 * noise3(p * 160.0));
+}
 vec3 terrainColor(vec3 p, vec3 n) {
+    if (cam.look.x > 0.5) return orangeSand(p, n.y);
     float wob = fbm(p * 2.4, 4) - 0.45;
     float alt = p.y / max(cam.origin.w, 0.01) + wob * 0.12;
     float flatness = n.y + wob * 0.22;
@@ -162,8 +205,20 @@ vec3 waterNormal(vec2 p, float t) {
     return normalize(vec3(-(hx - h) / e * s, 1.0, -(hz - h) / e * s));
 }
 
+vec3 wormColor(vec3 p, vec3 n, Primitive w) {
+    vec3 q = (p - w.positionRadius.xyz) / w.positionRadius.w;
+    worm(q, w.detail);
+    int part = wormPart; vec3 at = wormAt;
+    if (part == 1) return mix(vec3(0.30, 0.12, 0.06), vec3(0.035, 0.012, 0.008), smoothstep(0.05, 0.9, at.z));
+    if (part == 2) return mix(vec3(0.62, 0.42, 0.23), vec3(0.16, 0.065, 0.03), smoothstep(0.25, 1.15, at.z));
+    if (w.materialId == MAT_DIFFUSE) return w.colorRough.rgb;
+    float grime = 0.5 * fbm(q * 7.0, 4) + 0.5 * fbm(vec3(cos(at.x) * 9.0, sin(at.x) * 9.0, at.y * 1.4), 3);
+    vec3 skin = mix(vec3(0.17, 0.075, 0.035), vec3(0.46, 0.245, 0.115), smoothstep(0.25, 0.68, grime));
+    return mix(skin, vec3(0.52, 0.27, 0.11), 0.55 * smoothstep(0.3, 0.9, n.y)); // sand settles on top
+}
+
 bool closest(vec3 ro, vec3 rd, out Hit h) {
-    h.t = INF; h.mat = -1; h.rough = 1.0; h.color = vec3(0.0); h.n = vec3(0, 1, 0);
+    h.t = INF; h.mat = -1; h.rough = 1.0; h.creature = false; h.color = vec3(0.0); h.n = vec3(0, 1, 0);
     if (cam.vertical.w >= 0.0) {
         float tw = rayPlaneY(ro, rd, 0.0);
         if (tw < 400.0) { h.t = tw; h.mat = MAT_WATER; }
@@ -182,12 +237,17 @@ bool closest(vec3 ro, vec3 rd, out Hit h) {
         h.n = solidNormal(p);
         h.color = h.mat == MAT_ROCK ? strata(p) : prims[id].colorRough.rgb;
         h.rough = prims[id].colorRough.a;
+        h.creature = prims[id].type >= TYPE_WORM;
+        if (prims[id].type == TYPE_ROCK && h.mat == MAT_ROCK && cam.look.x > 0.5)
+            h.color = mix(vec3(0.20, 0.09, 0.04), vec3(0.47, 0.25, 0.115), smoothstep(0.3, 0.65, fbm(p * vec3(3.0, 11.0, 3.0), 4))); // desert varnish
+        if (prims[id].type == TYPE_WORM && (h.mat == MAT_ROCK || h.mat == MAT_DIFFUSE)) h.color = wormColor(p, h.n, prims[id]);
         return true;
     }
     if (h.mat < 0) return false;
     vec3 p = ro + rd * h.t;
     if (h.mat == MAT_WATER) { h.n = waterNormal(p.xz, h.t); return true; }
     if (h.mat == MAT_SALT) {
+        if (cam.look.x > 0.5) { h.color = orangeSand(p, 1.0); return true; }
         // Cracked polygons: distance to the border between jittered cells.
         vec2 g = p.xz * 1.6, c0 = floor(g); float d1 = 9.0, d2 = 9.0;
         for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
@@ -201,6 +261,12 @@ bool closest(vec3 ro, vec3 rd, out Hit h) {
     }
     h.n = terrainNormal(p.xz, h.t);
     h.color = terrainColor(p, h.n);
+    if (cam.look.x > 0.5) { // wind ripples, bending with the noise
+        float fade = exp(-h.t * 0.10), w = fbm(p * 2.2, 3) * 13.0 + fbm(p * 0.6, 2) * 15.6;
+        float ripple = cos((p.x * 0.93 + p.z * 0.36) * 95.0 + w) * 0.17 * fade * smoothstep(0.80, 0.93, h.n.y);
+        h.n = normalize(h.n + ripple * vec3(0.93, 0.0, 0.36));
+        return true;
+    }
     float bump = 0.35 / (1.0 + 0.25 * h.t);
     vec3 bq = p * 9.0;
     h.n = normalize(h.n + bump * (vec3(noise3(bq), noise3(bq + 31.0), noise3(bq + 57.0)) - 0.5));
@@ -208,7 +274,11 @@ bool closest(vec3 ro, vec3 rd, out Hit h) {
 }
 bool occluded(vec3 ro, vec3 rd) {
     int id;
-    if (traceSolids(ro, rd, INF, id) < INF) return true;
+    bool was = coarse;
+    coarse = true;
+    float t = traceSolids(ro, rd, INF, id);
+    coarse = was;
+    if (t < INF) return true;
     return traceTerrain(ro, rd, INF) < INF;
 }
 
@@ -231,7 +301,16 @@ vec3 radiance(vec3 ro, vec3 rd) {
     bool specular = true;
     for (uint b = 0u; b < pc.maxBounces; b++) {
         Hit h;
-        if (!closest(ro, rd, h)) return sum + thr * sky(rd, specular);
+        coarse = b > 0u;
+        if (!closest(ro, rd, h)) {
+            float veil = b == 0u ? dust(ro, rd, 60.0) * smoothstep(0.35, 0.0, rd.y) : 0.0;
+            return sum + thr * mix(sky(rd, specular), dustColor(), veil);
+        }
+        if (b == 0u) {
+            float veil = dust(ro, rd, h.t);
+            sum += thr * veil * dustColor();
+            thr *= 1.0 - veil;
+        }
         float fog = 1.0 - exp(-h.t * cam.lowerLeft.w * 0.12);
         // Distant sea melts into the horizon even in clear air.
         if (h.mat == MAT_WATER) fog = max(fog, smoothstep(60.0, 380.0, h.t));
@@ -239,12 +318,12 @@ vec3 radiance(vec3 ro, vec3 rd) {
         thr *= 1.0 - fog;
         vec3 p = ro + rd * h.t;
         bool last = b + 1u >= pc.maxBounces;
-        float lift = 0.002 * (1.0 + 0.3 * h.t);
+        float lift = (h.creature && b > 0u ? 0.012 : h.creature ? 0.004 : 0.002) * (1.0 + 0.3 * h.t);
 
         if (h.mat == MAT_WATER) {
             float f = schlick(max(dot(-rd, h.n), 0.0), 0.02);
             vec3 r = reflect(rd, h.n); r.y = abs(r.y) + 1e-3; r = normalize(r);
-            float depth = max(-terrainY(clamp(p.xz, -TERRAIN_HALF, TERRAIN_HALF)), 0.0);
+            float depth = max(-terrainY(cam.look.x > 0.5 ? p.xz : clamp(p.xz, -TERRAIN_HALF, TERRAIN_HALF)), 0.0);
             vec3 body = mix(vec3(0.17, 0.33, 0.28), vec3(0.008, 0.05, 0.085), 1.0 - exp(-depth * 5.0));
             if (last) return sum + thr * mix(body * (ambient + 0.25 * cam.sunColor.rgb * cam.sunDir.y), sky(r, false), f);
             ro = p + vec3(0, lift, 0); rd = r; specular = false;

@@ -203,7 +203,8 @@ void VulkanContext::submitAndWait() {
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) swapchainStale_ = true;
         else if (r != VK_SUBOPTIMAL_KHR) check(r, "vkQueuePresentKHR");
     }
-    check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, 5'000'000'000ull), "vkWaitForFences");
+    // Generous because some drivers finish compiling the shaders during the first frame.
+    check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, 30'000'000'000ull), "vkWaitForFences");
     check(vkResetFences(device_, 1, &fence_), "vkResetFences");
 }
 void VulkanContext::waitIdle() { vkDeviceWaitIdle(device_); }

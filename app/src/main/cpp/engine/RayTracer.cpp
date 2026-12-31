@@ -43,7 +43,7 @@ RayTracer::RayTracer(VulkanContext& vk) : vk_(vk) {
         if ((fp.optimalTilingFeatures & kNeed) == kNeed) heightFormat_ = VK_FORMAT_R16_UNORM;
         VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         si.magFilter = si.minFilter = VK_FILTER_LINEAR;
-        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
         check(vkCreateSampler(vk.device(), &si, nullptr, &sampler_), "vkCreateSampler");
         if (vk.hasTimestamps()) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};

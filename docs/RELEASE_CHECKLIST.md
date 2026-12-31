@@ -13,6 +13,7 @@
 - [ ] Orbit, pinch, two-finger drag, Height and Zoom respond at once, and the picture sharpens after letting go
 - [ ] Rotating the screen, switching apps and locking the phone return to the same scene
 - [ ] Cut and overlap shapes render correctly in every finish
+- [ ] A worm, two walkers and a rock stand on the ground on every land, and stay responsive while a slider moves
 - [ ] Selected-area rendering leaves the rest of the picture alone
 - [ ] A saved scene reopens the same after a restart
 - [ ] An exported picture opens in the gallery

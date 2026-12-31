@@ -238,9 +238,10 @@ private fun DrawScope.drawLines(camera: FloatArray, heights: FloatArray?, scene:
     if (horizon != Offset.Unspecified) drawLine(Ink.sun.copy(alpha = .8f), Offset(0f, horizon.y), Offset(size.width, horizon.y), 1.dp.toPx())
     scene.objects.forEachIndexed { i, o ->
         path.reset()
-        val hx = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> 1.35f; else -> 1f }
-        val hy = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> .35f; else -> 1f }
-        val corner = Array(8) { k -> p.at(o.x + if (k and 1 == 0) -hx else hx, o.y + if (k and 2 == 0) -hy else hy, o.z + if (k and 4 == 0) -hx else hx) }
+        val hx = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> 1.35f; Shape.Worm -> 1.6f; Shape.Walker -> .5f; else -> 1f }
+        val hy = o.size * when (o.shape) { Shape.Box -> .8f; Shape.Ring -> .35f; Shape.Worm -> 1.2f; else -> 1f }
+        val middle = if (o.shape == Shape.Worm || o.shape == Shape.Walker) o.y + hy else o.y // both stand on their origin
+        val corner = Array(8) { k -> p.at(o.x + if (k and 1 == 0) -hx else hx, middle + if (k and 2 == 0) -hy else hy, o.z + if (k and 4 == 0) -hx else hx) }
         for (k in 0 until 8) for (bit in listOf(1, 2, 4)) if (k and bit == 0) segment(corner[k], corner[k or bit])
         drawPath(path, if (i == selected) Ink.sun else Ink.text, style = Stroke((if (i == selected) 2 else 1).dp.toPx()))
     }
@@ -276,6 +277,7 @@ private fun DrawScope.drawLines(camera: FloatArray, heights: FloatArray?, scene:
     Dial("Sun position", s.sunAzimuth, -3.14f..3.14f, m::drag) { v -> m.edit { it.copy(sunAzimuth = v) } }
     Dial("Clouds", s.clouds, 0f..1f, m::drag) { v -> m.edit { it.copy(clouds = v) } }
     Dial("Haze", s.haze, 0f..1f, m::drag) { v -> m.edit { it.copy(haze = v) } }
+    Dial("Dust", s.dust, 0f..1f, m::drag) { v -> m.edit { it.copy(dust = v) } }
     Dial("Brightness", s.exposure, .3f..3f, m::drag) { v -> m.edit { it.copy(exposure = v) } }
 }
 
@@ -300,10 +302,16 @@ private val swatches = listOf(
         for ((name, c) in swatches) Box(Modifier.size(48.dp).clip(CircleShape).clickable { m.editSelected { it.copy(color = c) } }.semantics { contentDescription = "$name color" }.padding(6.dp)
             .background(Color(c[0].pow(), c[1].pow(), c[2].pow()), CircleShape).border(if (o.color == c) 3.dp else 1.dp, if (o.color == c) Ink.sun else Ink.edge, CircleShape))
     }
+    Dial("Size", o.size, .15f..4f, m::drag) { v -> m.editSelected { it.copy(size = v) } }
+    if (o.shape == Shape.Worm) {
+        Dial("Mouth", o.mouth, 0f..1f, m::drag) { v -> m.editSelected { it.copy(mouth = v) } }
+        Dial("Teeth", o.teeth, 0f..1f, m::drag) { v -> m.editSelected { it.copy(teeth = v) } }
+        Dial("Rough skin", o.skin, 0f..1f, m::drag) { v -> m.editSelected { it.copy(skin = v) } }
+    }
+    if (o.shape >= Shape.Worm) Dial("Turn", o.turn, -3.14f..3.14f, m::drag) { v -> m.editSelected { it.copy(turn = v) } }
     Dial("Left, right", o.x, -10f..10f, m::drag) { v -> m.editSelected { it.copy(x = v) } }
     Dial("Up, down", o.y, -1f..9f, m::drag) { v -> m.editSelected { it.copy(y = v) } }
     Dial("Near, far", o.z, -10f..10f, m::drag) { v -> m.editSelected { it.copy(z = v) } }
-    Dial("Size", o.size, .15f..4f, m::drag) { v -> m.editSelected { it.copy(size = v) } }
     Key("Delete shape", m::deleteSelected)
 }
 /** Scene colors are linear light; swatches are shown in sRGB. */

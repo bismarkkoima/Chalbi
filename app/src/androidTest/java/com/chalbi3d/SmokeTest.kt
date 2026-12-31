@@ -33,6 +33,27 @@ class SmokeTest {
         waitForPicture()
     }
 
+    @Test fun addsDesertShapesAndDust() {
+        waitForPicture()
+        rule.onNodeWithText("Shapes").performClick()
+        rule.onNodeWithText("Add worm").performClick()
+        for (dial in listOf("Mouth", "Teeth", "Rough skin", "Turn")) rule.onAllNodesWithContentDescription(dial).assertCountEquals(1)
+        rule.onNodeWithContentDescription("Mouth").performScrollTo().performTouchInput { swipeLeft() }
+        rule.onNodeWithText("Add walker").performScrollTo().performClick()
+        rule.onNodeWithText("2. Walker").assertExists()
+        rule.onAllNodesWithContentDescription("Mouth").assertCountEquals(0)
+        rule.waitForIdle()
+        waitForPicture()
+        rule.onNodeWithText("Add rock").performScrollTo().performClick()
+        rule.onNodeWithText("3. Rock").assertExists()
+        rule.onNodeWithText("Delete shape").performScrollTo().performClick()
+        rule.onNodeWithText("3. Rock").assertDoesNotExist()
+        rule.onNodeWithText("Sky").performClick()
+        rule.onNodeWithContentDescription("Dust").performScrollTo().performTouchInput { swipeRight() }
+        rule.waitForIdle()
+        waitForPicture()
+    }
+
     @Test fun exportsToGallery() {
         waitForPicture()
         val start = System.currentTimeMillis()
